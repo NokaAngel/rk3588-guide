@@ -1,0 +1,595 @@
+---
+layout: default
+title: "RK3588 Board: From Locked Android to Fully Working Ubuntu 22.04"
+---
+
+# RK3588 Board: From Locked Android to Fully Working Ubuntu 22.04
+
+This guide documents how we replaced the locked Android system on a BCM AR3588RK board (Rockchip RK3588) with Ubuntu 22.04, then worked through each piece of hardware until the board was fully usable: both Ethernet ports, the M.2 NVMe slot at full PCIe Gen3 x4 speed, the Mali GPU, the NPU, and updates that don't break booting.
+
+It is written as a record of what we tried, what failed and why, and what finally worked, with the commands we used. If you have the same board or a close relative of it, it should save you a lot of trial and error.
+
+Example configuration files are in the [`configs/`](configs/) folder.
+
+## Contents
+
+- [The board](#the-board)
+- [Warnings and disclaimer](#warnings-and-disclaimer)
+- [Prerequisites and tools](#prerequisites-and-tools)
+- [How the board boots](#how-the-board-boots)
+- [Phase 1: Identify the board and back up the eMMC](#phase-1-identify-the-board-and-back-up-the-emmc)
+- [Phase 2: The SD card route (failed)](#phase-2-the-sd-card-route-failed)
+- [Phase 3: Ubuntu 24.04 on the eMMC (failed)](#phase-3-ubuntu-2404-on-the-emmc-failed)
+- [Phase 4: Ubuntu 22.04 with the board's own device tree (worked)](#phase-4-ubuntu-2204-with-the-boards-own-device-tree-worked)
+- [Phase 5: Getting on the network](#phase-5-getting-on-the-network)
+- [Phase 6: Fixing the built-in Ethernet port](#phase-6-fixing-the-built-in-ethernet-port)
+- [Phase 7: GPU and NPU](#phase-7-gpu-and-npu)
+- [Phase 8: The M.2 NVMe slot](#phase-8-the-m2-nvme-slot)
+- [Phase 9: Safe updates](#phase-9-safe-updates)
+- [Troubleshooting and lessons learned](#troubleshooting-and-lessons-learned)
+- [Recovery: restoring over MaskROM](#recovery-restoring-over-maskrom)
+- [Current status](#current-status)
+- [Next steps](#next-steps)
+- [Example files](#example-files)
+
+## The board
+
+| Item | Details |
+| --- | --- |
+| Board | BCM AR3588RK (`rk3588_bcm`) |
+| SoC | Rockchip RK3588, 8 CPU cores |
+| Device tree model | `Rockchip RK3588 EVB4 LP4 V10 Board`, compatible `rockchip,rk3588-evb4-lp4-v10` |
+| RAM | 8 GB (Linux reports 7.7 GiB) |
+| Storage | Samsung eMMC, 32 GB (61,071,360 sectors of 512 bytes, 31,268,536,320 bytes) |
+| Original OS | Locked Android on Rockchip kernel 5.10.160. It did not accept USB keyboards or mice. |
+| MaskROM USB ID | `2207:350b` |
+| Ethernet | Built-in RK3588 GMAC1 with a Realtek RTL8211F PHY (`eth0`), plus an add-on Realtek RTL8111 PCIe card (`enP2p33s0`) |
+| M.2 NVMe slot | PCIe 3.0 x4 controller `pcie@fe150000` |
+| M.2 Wi-Fi slot | PCIe 2.0 x1 controller `fe190000`, with its own 3.3 V supply `vcc3v3_pcie20_wifi`. Android was set up for an RTL8852BE. |
+| Display | DisplayPort and eDP outputs. Both HDMI controllers are disabled in the board's device tree. The console currently shows on eDP-1. |
+| GPU | Mali-G610 |
+| NPU | RK3588 NPU, 6 TOPS |
+| Power | The adapter used is rated up to 120 W |
+
+## Warnings and disclaimer
+
+- **Only do this on hardware you own or are authorized to modify.**
+- **Back up the whole eMMC first.** Writing Linux to the eMMC replaces Android completely. With a full backup you can always go back (see [Recovery](#recovery-restoring-over-maskrom)).
+- **There is a bricking risk.** A bad bootloader or boot entry can leave the board unable to boot. On this board the U-Boot menu does not show on the monitor, so you cannot pick a fallback entry with a keyboard. The way back is MaskROM over USB, which is why the full backup matters.
+- **Use a cold power cycle when testing storage or boot changes.** The NVMe slot has no power switch the kernel can control, so a warm reboot does not reset the drive. Shut down, unplug the power for several seconds, and plug it back in.
+- **Double-check device names before writing anything.** On the PC, `dd` to the wrong disk will destroy data.
+- Results here are specific to this board, this Ubuntu image and these drives. Similar boards may behave differently.
+
+## Prerequisites and tools
+
+**Hardware**
+
+- The RK3588 board and its power supply
+- A Linux PC (we used Ubuntu). The Rockchip tools worked more reliably there than on Windows.
+- A USB data cable from the PC to the board's USB OTG port
+- A DisplayPort monitor and a USB keyboard for the board's console
+- An Ethernet cable
+- Optional but recommended: a 3.3 V USB-to-TTL serial adapter (CP2102 or CH340) for the board's UART header, at 1500000 baud. We did not need one in the end, but it shows exactly where a boot stops.
+- An NVMe drive for the M.2 slot (see [Phase 8](#phase-8-the-m2-nvme-slot) for why the drive choice mattered)
+
+**Software on the PC**
+
+- `rkdeveloptool` 1.32 (Rockchip's open-source command line tool)
+- An RK3588 loader for MaskROM: `rk3588_spl_loader_v1.15.113.bin`
+- Device tree tools: `device-tree-compiler` (`dtc`, which also provides `fdtoverlay`)
+- Tools to unpack an Android boot image, to get the board's own device tree
+
+Build dependencies for `rkdeveloptool`:
+
+```bash
+sudo apt-get install -y g++ make libusb-1.0-0-dev libudev-dev dh-autoreconf pkg-config device-tree-compiler
+```
+
+**USB access without sudo.** This udev rule lets your user talk to the board in MaskROM:
+
+```bash
+echo 'SUBSYSTEM=="usb", ATTRS{idVendor}=="2207", ATTRS{idProduct}=="350b", MODE="0666", GROUP="plugdev"' | sudo tee /etc/udev/rules.d/99-rk3588-rockusb.rules
+sudo udevadm control --reload-rules
+```
+
+Replug the board afterwards so the rule applies.
+
+**Entering MaskROM.** Hold the Recovery or Mode key while connecting the USB cable to the PC. Check that the PC sees it:
+
+```bash
+lsusb -d 2207:350b
+rkdeveloptool ld
+```
+
+Note: after a loader has been pushed, `rkdeveloptool ld` may still print "Maskrom". The reliable check is whether chip and flash info reads (`rci`, `rfi`) work.
+
+## How the board boots
+
+```mermaid
+flowchart TD
+    A[Power on] --> B[RK3588 boot ROM]
+    B -->|valid loader at eMMC sector 64| C[First-stage loader on eMMC]
+    B -->|no valid loader on eMMC| D{SD card bootable?}
+    D -->|no, on this board| M[MaskROM over USB]
+    C --> E[U-Boot on eMMC]
+    E --> F[extlinux.conf in /boot/extlinux]
+    F --> G[Kernel 5.10.0-1012-rockchip + custom DTB from /boot/dtbs-custom]
+    G --> H[Ubuntu 22.04 root on eMMC]
+    H --> I[/data on NVMe, mounted with nofail/]
+    M -->|rkdeveloptool db loader| R[Read, write or restore eMMC]
+```
+
+Key points we learned about this boot chain:
+
+- The boot ROM in the chip cannot be locked. It tries the eMMC first and only looks at the SD card if the eMMC has no valid loader.
+- The vendor U-Boot adds its own boot arguments from the device tree `chosen` node (for example `earlycon` and `androidboot.fwver`) to the ones in `extlinux.conf`.
+- The U-Boot menu never appeared on our monitor, so a broken default boot entry cannot be fixed from the console. Keep changes safe and keep the MaskROM route ready.
+
+## Phase 1: Identify the board and back up the eMMC
+
+**Goal:** confirm what the board is and save a complete copy of the eMMC before changing anything.
+
+1. Put the board in MaskROM and push the loader into RAM. This does not write anything to storage:
+
+   ```bash
+   cd ~/Downloads/rk3588-tools/rkdeveloptool
+   sudo ./rkdeveloptool db ~/Downloads/rk3588-tools/rk3588_spl_loader_v1.15.113.bin
+   ./rkdeveloptool ld
+   ```
+
+2. Read the chip and flash information. These reads only work once the loader is running, which also proves the push worked. The board reported an RK3588 and a Samsung eMMC of 61,071,360 sectors. The unsigned loader was accepted, so secure boot was not blocking us.
+
+   ```bash
+   ./rkdeveloptool rci
+   ./rkdeveloptool rfi
+   ./rkdeveloptool ppt
+   ```
+
+3. Back up the full eMMC. We already had a full image, `emmc-full.img`, of exactly 31,268,536,320 bytes (61,071,360 sectors), with a second copy on a server. Check that any backup you have is the full size, not just an Android firmware file. A full read uses `rkdeveloptool rl`:
+
+   ```bash
+   ./rkdeveloptool rl 0 61071360 emmc-full.img
+   ls -l emmc-full.img   # expect 31268536320 bytes
+   ```
+
+**What the Android partition table looked like** (from the backup):
+
+| # | Name | Start sector |
+| --- | --- | --- |
+| 1 | security | 8192 |
+| 2 | uboot | 16384 |
+| 3 | trust | 32768 |
+| 4 | misc | 40960 |
+| 5 | dtbo | 49152 |
+| 6 | vbmeta | 57344 |
+| 7 | boot | 59392 |
+| 8 | recovery | 161792 |
+| 9 | backup | 407552 |
+| 10 | cache | 1169408 |
+| 11 | metadata | 1955840 |
+| 12 | baseparameter | 1988608 |
+| 13 | super | 1990656 |
+| 14 | userdata | 8364032 |
+
+The first-stage loader sits at sector 64, before the first partition.
+
+**An earlier attempt.** A previous attempt had zeroed the start of the Android boot partition (sector 59392) and the recovery header. That stops Android from booting, but the vendor U-Boot still runs, and it did not boot from SD. If you find your board in that state, restoring those sectors from the backup brings Android back.
+
+## Phase 2: The SD card route (failed)
+
+**Goal:** boot Linux from a microSD card so the eMMC and Android stay untouched.
+
+1. We wrote Ubuntu 24.04 Server for the Firefly AIO-3588L (kernel 6.1) to a microSD card:
+
+   ```bash
+   sudo umount /dev/sdX?* ; sudo wipefs -a /dev/sdX && sudo dd if=ubuntu-24.04-preinstalled-server-arm64-aio-3588l.img of=/dev/sdX bs=4M conv=fsync status=progress && sync
+   ```
+
+   Replace `/dev/sdX` with the card's real device.
+
+2. With the card in the board, LED1 lit up green, which on this board usually means it did not boot. The board did not appear on the network or on USB. The vendor U-Boot stayed in control and did not hand off to the card. It appears to accept only cards in Rockchip's own factory format.
+
+3. Next we blanked the first-stage loader on the eMMC (sectors 64 to 4760, about 2.4 MB) through MaskROM, so the boot ROM would skip the eMMC and try the SD card. The write read back as all zeros, and the rest of the eMMC was untouched.
+
+4. After a power cycle with the card in, the board showed no lights at all. Plugged into the PC, it came up in plain MaskROM by itself. The boot ROM had looked at the SD card and rejected it, even though the card held a valid Rockchip loader in the right place. The likely cause is the SD slot itself, for example its wiring or its power switch, which the Android device tree shows is controlled by a GPIO. The large 238 GB card was a less likely factor.
+
+**Result:** SD boot did not work on this board. We moved on to writing Linux directly to the eMMC.
+
+## Phase 3: Ubuntu 24.04 on the eMMC (failed)
+
+**Goal:** boot Linux from the eMMC, which the board always boots from.
+
+### Attempt 1: Ubuntu 24.04 with the Firefly AIO-3588L device tree
+
+We wrote the Ubuntu 24.04 AIO-3588L image to the eMMC over MaskROM. The green light came on and then went off. The board was not in MaskROM, so the image's bootloader had started, but the monitor stayed black and the board never joined the network. The Ethernet jack showed only its orange light.
+
+### Attempt 2: Ubuntu 24.04 with the EVB4 device tree
+
+The same image includes a device tree for Rockchip's RK3588 EVB4 reference board, which is the design this board's Android identifies as. We changed the boot config to load the EVB4 device tree and wrote the image again. This time LED1 stayed green, and there was still no network.
+
+**Why it failed:** the board's Android runs Rockchip's 5.10 kernel with its own device tree. The 6.1 kernel and the generic device trees did not match how this board wires up power, Ethernet and display. Comparing the device trees showed that the generic one reset the Ethernet chip on the wrong pin, left the SD slot turned off, and sent video to the wrong output.
+
+## Phase 4: Ubuntu 22.04 with the board's own device tree (worked)
+
+**Goal:** use a kernel from the same family as the board's Android, with the board's own device tree.
+
+### What we used
+
+- Joshua Riek's **Ubuntu 22.04 Server image for the AIO-3588L** (`ubuntu-22.04-preinstalled-server-arm64-aio-3588l.img`), kernel `5.10.0-1012-rockchip`, the same Rockchip 5.10 family as Android.
+- The board's **own device tree**, taken from the Android boot image in the eMMC backup, with the Android `dtbo` overlay merged in. The overlay only carried reboot-mode settings, and the merged file was identical to the base device tree. We saved it as `rk3588-bcm-ar3588rk.dtb`.
+
+### Preparing the image
+
+1. Verify and unpack the download:
+
+   ```bash
+   sha256sum -c ubuntu-22.04-preinstalled-server-arm64-aio-3588l.img.xz.sha256
+   xz -dk ubuntu-22.04-preinstalled-server-arm64-aio-3588l.img.xz
+   ```
+
+2. Get the board's device tree from the backup. Unpack the Android `boot` partition from `emmc-full.img` with an Android boot image unpacker, then decompile the device tree it contains:
+
+   ```bash
+   dtc -I dtb -O dts -o android.dts boot-unpacked/dtb
+   grep -m1 model android.dts
+   # model = "Rockchip RK3588 EVB4 LP4 V10 Board-> ..."
+   ```
+
+   If you want to apply the `dtbo` overlay as well, extract it from the `dtbo` partition and merge it with `fdtoverlay`.
+
+3. Put the device tree into the image and point the boot config at it. The image has two partitions: partition 1 starts at sector 32768 and the root filesystem starts at sector 40960. Mount the root filesystem from the image (for example with `losetup -Pf` and `mount`), copy the DTB to `/lib/firmware/5.10.0-1012-rockchip/device-tree/rockchip/rk3588-bcm-ar3588rk.dtb`, and edit the boot files:
+
+   - In `/boot/extlinux/extlinux.conf`, replace `fdtdir /lib/firmware/5.10.0-1012-rockchip/device-tree/` with `fdt /lib/firmware/5.10.0-1012-rockchip/device-tree/rockchip/rk3588-bcm-ar3588rk.dtb` in each entry, and add `console=ttyFIQ0,1500000` to the `append` line.
+   - In `/etc/default/u-boot`, set `U_BOOT_FDT="rockchip/rk3588-bcm-ar3588rk.dtb"` so a later regeneration of the boot config keeps the right device tree.
+
+   The prepared `extlinux.conf` looked like this:
+
+   ```text
+   label l0
+   	menu label Ubuntu 22.04.5 LTS 5.10.0-1012-rockchip
+   	linux /boot/vmlinuz-5.10.0-1012-rockchip
+   	initrd /boot/initrd.img-5.10.0-1012-rockchip
+   	fdt /lib/firmware/5.10.0-1012-rockchip/device-tree/rockchip/rk3588-bcm-ar3588rk.dtb
+   	append root=UUID=<ROOT-UUID> rootwait rw console=ttyS2,1500000 console=ttyFIQ0,1500000 console=tty1 cgroup_enable=cpuset cgroup_memory=1 cgroup_enable=memory
+   ```
+
+4. Split the prepared image into two parts so each can be written at its own offset: the head (sectors 0 to 40959, 20 MiB) and the root filesystem (from sector 40960). For example:
+
+   ```bash
+   dd if=ubuntu-22.04-prepared.img of=u2204-head.img bs=512 count=40960
+   dd if=ubuntu-22.04-prepared.img of=u2204-root-bcm.img bs=512 skip=40960
+   ```
+
+### Writing it to the eMMC
+
+Put the board in MaskROM, then:
+
+```bash
+./rkdeveloptool db ~/Downloads/rk3588-tools/rk3588_spl_loader_v1.15.113.bin
+./rkdeveloptool wl 0 u2204-head.img
+./rkdeveloptool wl 40960 u2204-root-bcm.img
+```
+
+The write took about 3 minutes. We read the device tree back from the board and confirmed it matched the prepared file.
+
+Then unplug USB, connect Ethernet, plug the monitor into a DisplayPort jack, and power cycle the board. Give the first boot 2 to 3 minutes, because it resizes the filesystem and runs cloud-init.
+
+**Result: it came up.** This was the first time Linux ran on this board. The default login for this image is `ubuntu` / `ubuntu`, and it asks you to set a new password.
+
+## Phase 5: Getting on the network
+
+After the first boot, both network ports showed as down.
+
+- `eth0`, the built-in port, found its RTL8211F PHY but failed to start.
+- `enP2p33s0`, the add-on RTL8111 PCIe port, loaded its driver fine and only reported no cable.
+
+We moved the cable to the add-on port and made every wired port use DHCP whenever a cable is plugged in. This also avoids a problem a friend hit with a Debian variant, where the network only worked if the cable was plugged in during initial setup: cloud-init only configures the port it saw on first boot.
+
+```bash
+echo 'network: {version: 2, ethernets: {all-wired: {match: {name: "e*"}, dhcp4: true, optional: true}}}' | sudo tee /etc/netplan/99-all-ports.yaml
+sudo chmod 600 /etc/netplan/99-all-ports.yaml && sudo netplan apply && ip -br addr
+```
+
+The one-line form avoids indentation mistakes when typing on the board's console. If netplan still does not bring the port up, this works as a temporary fallback:
+
+```bash
+sudo ip link set enP2p33s0 up && sudo dhclient -v enP2p33s0
+```
+
+The board got an address, and we set up SSH key login from the PC:
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/rk3588_board
+ssh-copy-id -i ~/.ssh/rk3588_board.pub ubuntu@192.168.1.x
+```
+
+A `Host rk3588` entry in `~/.ssh/config` then lets you connect with `ssh rk3588`. Because the address comes from DHCP, it can change when you switch ports. A DHCP reservation on your router keeps it stable.
+
+See [`configs/99-all-ports.yaml`](configs/99-all-ports.yaml).
+
+## Phase 6: Fixing the built-in Ethernet port
+
+**Symptom:** `eth0` (GMAC1 with an RTL8211F PHY) failed to start. LED1 also behaved oddly during boot.
+
+**Cause:** the board's device tree puts the `work` LED (LED1), which uses the `heartbeat` trigger, on **GPIO3 PB7**. The Ethernet PHY's reset line, `snps,reset-gpio`, is on the **same pin**. The LED's blinking kept the PHY in reset.
+
+**Fix:** disable the `leds` node in a copy of the device tree. We tested it live first by stopping the LED, and the port came up straight away.
+
+```diff
+ 	leds {
++		status = "disabled";
+ 		compatible = "gpio-leds";
+```
+
+The change went into a new device tree, `rk3588-bcm-ar3588rk-v2.dtb`, used by a new boot entry, `l0v2`. The previous entry stayed as a fallback.
+
+**Side effect:** LED1 stays off permanently.
+
+**Result:** `eth0` links at 1 Gbps. Later we moved the cable to the built-in port and it worked, so both Ethernet ports are working.
+
+See [`configs/dts-diffs.md`](configs/dts-diffs.md).
+
+## Phase 7: GPU and NPU
+
+### GPU (Mali-G610)
+
+The kernel Mali driver was already present (`/dev/mali0`, kernel driver g18p0). We installed the firmware and the userspace driver from the image's repositories, plus `clinfo`:
+
+```bash
+sudo apt-get -y install mali-g610-firmware libmali-g610-x11
+sudo apt-get install -y clinfo
+clinfo
+```
+
+**Result:** OpenCL 3.0 on the Mali-G610, with 4 compute units and access to the full 8 GB of RAM, and a real compute job ran on it. Vulkan is not available with this driver, which only matters for some graphics applications.
+
+### NPU
+
+The RKNPU kernel driver was loaded, version 0.9.6:
+
+```bash
+sudo cat /sys/kernel/debug/rknpu/version
+```
+
+We installed Rockchip's runtime libraries: `librknnrt.so` 2.3.2, `rknn_server`, and `librkllmrt.so` 1.1.4, plus the Python package `rknn-toolkit-lite2` 2.3.2 for the `ubuntu` user.
+
+```bash
+pip3 list --user | grep -i rknn
+strings /usr/lib/librknnrt.so | grep "librknnrt version"
+```
+
+**Result:** a ResNet18 image classification test ran in about 3.9 ms across all 3 NPU cores.
+
+Note: the RKLLM library logs a warning that the RKNPU driver version is low. It did not stop the NPU test from running, but it is worth keeping in mind for RKLLM language models.
+
+## Phase 8: The M.2 NVMe slot
+
+This took the longest, and the answer turned out to be simpler than it looked.
+
+### Symptoms with the first drive
+
+After an NVMe drive was installed, the board booted very slowly. The drive was a Silicon Motion SM2262/SM2262EN controller. The kernel log showed:
+
+- The PCIe link came up, and the drive was detected (`nvme nvme0: pci function 0000:01:00.0`).
+- Admin setup worked, including a `missing or invalid SUBNQN field` message, which is harmless.
+- The first real read timed out: `I/O ... timeout, aborting`, then `reset controller`.
+- The reset failed too: `Device not ready; aborting reset, CSTS=0x1`.
+- The drive was removed: `Removing after probe failure`, `unable to read partition table`.
+
+Linux retried for minutes, which is why booting was so slow.
+
+### What we tried
+
+| Change | Result |
+| --- | --- |
+| `pcie_aspm=off nvme_core.default_ps_max_latency_us=0` (power saving off) | Boot time dropped at first, but the drive still failed on a cold start |
+| Limit the slot to PCIe Gen2 (`max-link-speed = <0x02>` on `pcie@fe150000`) | Link came up at Gen2, but the same timeout and `CSTS=0x1` |
+| `pci=nomsi` boot entry (`l0v3`) | Same failure, and it slowed down the onboard Ethernet |
+
+Other observations:
+
+- After a warm reboot the drive did not link at all. The NVMe controller's device tree node has no `vpcie3v3` regulator (`no vpcie3v3 regulator found`), so the slot is not power cycled on reboot and the drive is not reset. **NVMe tests need a cold power cycle.**
+- The drive reported a partition table larger than the drive, which hinted it might be in a bad state.
+- Research found the same `CSTS=0x1` failure reported by others on RK3588 boards, so it is not unique to this board. The PCIe link trained cleanly with no errors, and the drive answered its setup commands, then locked up on its first real read and ignored resets. That pointed at the drive's own firmware.
+
+### The fix: a different drive
+
+We installed a new M.2 drive, a 240 GB Transcend (SM2262 controller). It passed every read test with no errors, timeouts or resets, read at about 1.2 to 1.3 GB/s at Gen2, and its health report was clean. **The slot, its power and the PCIe link were fine all along. The first drive was bad.**
+
+### Setting up the new drive
+
+The new drive had an NTFS partition on it, which we replaced. We formatted it as ext4 and mounted it at `/data`. Always check the device name before formatting, because formatting erases the drive:
+
+```bash
+lsblk -o NAME,SIZE,MODEL,FSTYPE,MOUNTPOINT   # confirm the NVMe device name first
+sudo mkfs.ext4 -L data /dev/nvme0n1
+sudo mkdir -p /data
+sudo mount /data   # uses the /etc/fstab entry below
+```
+
+Then we added this line to `/etc/fstab` (see [`configs/fstab.snippet`](configs/fstab.snippet)):
+
+```text
+UUID=<DATA-UUID> /data ext4 defaults,noatime,nofail,x-systemd.device-timeout=10s 0 2
+```
+
+`nofail` and the short device timeout mean the board still boots normally if the drive is missing or fails.
+
+We also switched the default boot entry back from `l0v3` (`pci=nomsi`) to `l0v2`.
+
+At Gen2, a 1 GB file test wrote at about 570 MB/s and read at about 575 MB/s, with matching data and no errors.
+
+### Back to Gen3
+
+Gen3 was not the cause of the first drive's failure, since it failed the same way at Gen2 and Gen3. We made a Gen3 device tree, `rk3588-bcm-ar3588rk-v3g3.dtb`, which puts `max-link-speed = <0x03>` back on `pcie@fe150000` and keeps the LED fix, and a new default entry, `l0v4`. After a cold start:
+
+```bash
+sudo lspci -vv | grep -E "^[0-9a-f:.]+ |LnkSta:"
+```
+
+The drive reported `Speed 8GT/s, Width x4`, which is PCIe Gen3 x4.
+
+| Test | Gen2 | Gen3 x4 |
+| --- | --- | --- |
+| Raw reads | about 1.3 GB/s | about 2.1 GB/s |
+| File writes | about 570 MB/s | about 680 MB/s |
+| File reads | about 575 MB/s | about 775 MB/s |
+
+Gen3 (`l0v4`) is the default. The boot parameters `pcie_aspm=off nvme_core.default_ps_max_latency_us=0` are kept.
+
+## Phase 9: Safe updates
+
+Most updates are safe. The risk is in the packages that control booting: a kernel or bootloader package can regenerate `/boot/extlinux/extlinux.conf` and wipe the custom entries, or replace device trees.
+
+### 1. Hold the boot-critical packages
+
+```bash
+sudo apt-mark hold linux-image-5.10.0-1012-rockchip linux-image-rockchip \
+  linux-modules-5.10.0-1012-rockchip linux-modules-extra-5.10.0-1012-rockchip \
+  linux-headers-5.10.0-1012-rockchip linux-headers-rockchip linux-rockchip \
+  linux-rockchip-headers-5.10.0-1012 rockchip-firmware u-boot-aio-3588l u-boot-menu \
+  ubuntu-rockchip-settings ubuntu-rockchip-settings-server
+apt-mark showhold
+```
+
+### 2. Stop the boot menu from being regenerated
+
+In `/etc/default/u-boot`, set `U_BOOT_UPDATE="false"`. We also set `U_BOOT_FDT` to the custom Gen3 device tree and `U_BOOT_PARAMETERS` to our kernel parameters, and put the same parameters in `/etc/kernel/cmdline`, so even a manual rebuild would come out right. See [`configs/u-boot.default.snippet`](configs/u-boot.default.snippet).
+
+### 3. Keep custom device trees out of package folders
+
+We copied the custom DTBs to `/boot/dtbs-custom/` and pointed every `extlinux.conf` entry there, instead of the kernel package's device tree folder, which a package can overwrite.
+
+```bash
+ls -l /boot/dtbs-custom/
+# rk3588-bcm-ar3588rk.dtb  rk3588-bcm-ar3588rk-v2.dtb  rk3588-bcm-ar3588rk-v3g3.dtb
+```
+
+### 4. Backups to the NVMe
+
+The script `/usr/local/sbin/rk3588-backup` copies the root filesystem to `/data/backup/rootfs` with `rsync`, saves the boot configuration, device trees, `fstab`, netplan, APT settings and package lists in a timestamped `meta-` folder, and saves a read-only copy of the first 32 MiB of the eMMC (partition table and bootloader). It refuses to run if `/data` is not mounted or the filesystems are not the expected ones.
+
+```bash
+sudo rk3588-backup
+```
+
+An APT hook, `/etc/apt/apt.conf.d/05rk3588-backup`, runs `rk3588-backup --auto` before package changes, at most once every 24 hours. A failed backup never blocks APT. See [`configs/rk3588-backup`](configs/rk3588-backup) and [`configs/05rk3588-backup`](configs/05rk3588-backup).
+
+Note: this backup lives on the NVMe in the same board. Keep the full MaskROM eMMC image on another computer as well.
+
+### 5. Automatic security updates, without reboots
+
+`/etc/apt/apt.conf.d/52rk3588-unattended-upgrades` turns on automatic security updates, blacklists the boot-critical packages, and disables automatic reboots. See [`configs/52rk3588-unattended-upgrades`](configs/52rk3588-unattended-upgrades).
+
+### 6. Dry run, then update
+
+Before upgrading, we simulated it and checked that nothing boot-related would be installed and nothing removed:
+
+```bash
+sudo apt update
+apt-get -s dist-upgrade | grep -E '^(Remv|Purg) |^Inst (linux-|u-boot|flash-kernel|ubuntu-rockchip-settings)'
+sudo apt-get -y -o Dpkg::Options::=--force-confold dist-upgrade
+```
+
+**Result:** all 262 updates installed, nothing was removed, and every check afterwards passed. The holds, the boot entries and the custom device trees were unchanged.
+
+After updating, restart with a cold power cycle: `sudo poweroff`, unplug the power for a few seconds, then plug it back in.
+
+## Troubleshooting and lessons learned
+
+| Problem | Cause | Fix |
+| --- | --- | --- |
+| Board does not boot from SD | Vendor U-Boot ignored the Ubuntu card, and even with the eMMC loader blanked the boot ROM did not boot from SD (likely the slot's wiring or power) | Write Linux directly to the eMMC over MaskROM |
+| Ubuntu 24.04 (kernel 6.1) does not boot properly | Kernel and generic device trees do not match this board's wiring | Ubuntu 22.04 with kernel 5.10 and the board's own Android device tree |
+| Black screen | The board uses DisplayPort/eDP, and HDMI is disabled in its device tree | Use a DisplayPort monitor, try the other DisplayPort jack |
+| Network only works if plugged in at first setup | cloud-init configures only the port seen on first boot | netplan rule matching `e*` |
+| Built-in Ethernet fails to start | LED1 heartbeat on GPIO3 PB7, shared with the PHY reset | Disable the `leds` node in the device tree |
+| NVMe: timeouts, `CSTS=0x1`, very slow boot | A bad SM2262 drive. ASPM, Gen2 and `pci=nomsi` did not change it | Replace the drive |
+| NVMe missing after a warm reboot | The slot has no `vpcie3v3` regulator, so the drive is not reset | Cold power cycle |
+| `pci=nomsi` | Did not help the NVMe and slowed the onboard Ethernet | Do not use it |
+| U-Boot menu not visible | Menu does not show on the monitor | Only use boot changes that cannot stop the board booting, keep MaskROM recovery ready |
+| USB 3 hub reconnects periodically | Not resolved yet. A Genesys Logic USB 3 hub disconnects and reconnects now and then. | Open issue |
+
+Other lessons:
+
+- Change one thing at a time, and put every device tree change in a new DTB with a new boot entry, keeping the old entries.
+- Rule out the hardware itself. A lot of time went into NVMe settings when the drive was faulty. Testing a suspect drive in another PC or a USB enclosure early would have saved time.
+- Watch the LEDs, but do not rely on them. LED1 behaved differently in each failed boot, and later turned out to share a pin with the Ethernet PHY reset.
+
+## Recovery: restoring over MaskROM
+
+If the board no longer boots, MaskROM still works, because it lives in the chip's boot ROM.
+
+1. Put the board in MaskROM and connect it to the PC.
+2. Push the loader:
+
+   ```bash
+   ./rkdeveloptool ld
+   ./rkdeveloptool db rk3588_spl_loader_v1.15.113.bin
+   ```
+
+3. Restore the full Android backup. The full image can be written in parts the same way the Ubuntu image was, for example the head at sector 0 and the rest at a later sector, if a single large write is unreliable:
+
+   ```bash
+   ./rkdeveloptool wl 0 emmc-full.img
+   ```
+
+   Writing the full 31 GB takes a while over USB. Keep the board powered and connected until it finishes.
+
+4. To undo only the SD card experiment, the first-stage loader area (sectors 64 to 4760) can be written back from the backup instead of the whole image:
+
+   ```bash
+   ./rkdeveloptool wl 64 idb-restore-64-4760.bin
+   ```
+
+5. Read back and compare before resetting:
+
+   ```bash
+   ./rkdeveloptool rl 64 4697 readback.bin   # 4697 sectors = sectors 64 to 4760
+   cmp readback.bin idb-restore-64-4760.bin
+   ./rkdeveloptool rd
+   ```
+
+If Ubuntu boots but its configuration is broken, the backups in `/data/backup` hold the root filesystem, `extlinux.conf`, the custom device trees and the first 32 MiB of the eMMC. If the NVMe is not available, MaskROM can still read and write the eMMC from the PC.
+
+## Current status
+
+| Component | Status |
+| --- | --- |
+| Ubuntu 22.04.5 on eMMC, kernel 5.10.0-1012-rockchip | Working, default boot entry `l0v4` |
+| Display (DisplayPort/eDP) console | Working (console on eDP-1) |
+| USB ports and keyboard | Working |
+| Built-in Ethernet (`eth0`, RTL8211F) | Working at 1 Gbps, LED1 permanently off |
+| Add-on Ethernet (`enP2p33s0`, RTL8111) | Working |
+| SSH | Working |
+| M.2 NVMe | Working at PCIe Gen3 x4, ext4 mounted at `/data` with `nofail` |
+| GPU (Mali-G610) | Working, OpenCL 3.0 |
+| NPU | Working, RKNPU 0.9.6, RKNN runtime 2.3.2, RKLLM runtime 1.1.4 |
+| Updates | 262 updates applied, boot packages held, automatic security updates on, backups to NVMe |
+| M.2 Wi-Fi slot | Not tested, no card installed. Controller reports no link, which is expected with an empty slot. |
+| USB 3 hub | Known issue: periodic reconnects |
+| SD card boot | Does not work on this board |
+| HDMI | Disabled in the board's device tree |
+
+## Next steps
+
+- Install a Wi-Fi card. The RTL8852BE that Android was set up for is the safest choice. This kernel does not include its driver, so it will need to be added.
+- Investigate the USB 3 hub reconnects.
+- Try RKLLM language models on the NPU.
+- Consider a DHCP reservation on the router so the board keeps the same address.
+
+## Example files
+
+| File | What it is |
+| --- | --- |
+| [`configs/extlinux.conf`](configs/extlinux.conf) | Final boot menu with the Gen3 default and fallbacks |
+| [`configs/99-all-ports.yaml`](configs/99-all-ports.yaml) | netplan config for all wired ports |
+| [`configs/fstab.snippet`](configs/fstab.snippet) | Root and `/data` mount lines |
+| [`configs/u-boot.default.snippet`](configs/u-boot.default.snippet) | `/etc/default/u-boot` settings that stop boot menu regeneration |
+| [`configs/kernel-cmdline`](configs/kernel-cmdline) | `/etc/kernel/cmdline` |
+| [`configs/dts-diffs.md`](configs/dts-diffs.md) | Device tree changes for the Ethernet fix and NVMe link speed |
+| [`configs/rk3588-backup`](configs/rk3588-backup) | Backup script |
+| [`configs/05rk3588-backup`](configs/05rk3588-backup) | APT pre-invoke backup hook |
+| [`configs/52rk3588-unattended-upgrades`](configs/52rk3588-unattended-upgrades) | Automatic security update settings |
+
+Placeholders: `<ROOT-UUID>` and `<DATA-UUID>` stand for filesystem UUIDs, and `192.168.1.x` stands for the board's address.

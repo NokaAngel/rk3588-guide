@@ -1,0 +1,26 @@
+// /etc/apt/apt.conf.d/52rk3588-unattended-upgrades
+// RK3588: automatic security updates without changing boot-critical packages.
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+Unattended-Upgrade::Automatic-Reboot "false";
+Unattended-Upgrade::Automatic-Reboot-WithUsers "false";
+Unattended-Upgrade::Package-Blacklist {
+    "^linux-headers-5\.10\.0-1012-rockchip$";
+    "^linux-headers-rockchip$";
+    "^linux-image-5\.10\.0-1012-rockchip$";
+    "^linux-image-rockchip$";
+    "^linux-modules-5\.10\.0-1012-rockchip$";
+    "^linux-modules-extra-5\.10\.0-1012-rockchip$";
+    "^linux-rockchip$";
+    "^linux-rockchip-headers-5\.10\.0-1012$";
+    "^rockchip-firmware$";
+    "^u-boot-aio-3588l$";
+    "^u-boot-menu$";
+    "^ubuntu-rockchip-settings$";
+    "^ubuntu-rockchip-settings-server$";
+    "^linux-(image|modules|headers|dtb)";
+    "^linux-rockchip";
+    "^u-boot";
+    "^flash-kernel$";
+    "^ubuntu-rockchip-";
+};

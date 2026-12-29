@@ -1,0 +1,127 @@
+#!/bin/bash
+# Back up the RK3588 eMMC system to the NVMe drive.
+# Usage: rk3588-backup [--auto]
+#
+# Sanitized example. Replace the two UUIDs with the output of:
+#   findmnt -n -o UUID --mountpoint /
+#   findmnt -n -o UUID --mountpoint /data
+set -u
+umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+ROOT_UUID="<ROOT-UUID>"
+DATA_UUID="<DATA-UUID>"
+DEST=/data/backup
+STAMP=/var/lib/rk3588-backup/last-success
+AUTO=0
+
+if [ "$#" -gt 0 ]; then
+  case "$1" in
+    --auto) AUTO=1 ;;
+    *) echo "Usage: $0 [--auto]" >&2; exit 2 ;;
+  esac
+fi
+
+finish() {
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "rk3588-backup: backup failed (exit $rc)" >&2
+  fi
+  if [ "$AUTO" -eq 1 ]; then exit 0; fi
+  exit "$rc"
+}
+trap finish EXIT
+set -e
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "rk3588-backup must run as root" >&2
+  exit 1
+fi
+
+mkdir -p /var/lib/rk3588-backup
+exec 9>/run/rk3588-backup.lock
+if ! flock -n 9; then
+  echo "rk3588-backup: another backup is running" >&2
+  if [ "$AUTO" -eq 1 ]; then exit 0; fi
+  exit 1
+fi
+
+if [ "$AUTO" -eq 1 ] && [ -f "$STAMP" ]; then
+  last=$(cat "$STAMP" 2>/dev/null || echo 0)
+  now=$(date +%s)
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  if [ "$now" -ge "$last" ] && [ $((now-last)) -lt 86400 ] && mountpoint -q /data && [ -d "$DEST/rootfs/boot" ]; then
+    exit 0
+  fi
+fi
+
+if ! mountpoint -q /data; then
+  echo "rk3588-backup: /data is not mounted; refusing to back up" >&2
+  exit 1
+fi
+if [ "$(findmnt -n -o UUID --mountpoint /data)" != "$DATA_UUID" ]; then
+  echo "rk3588-backup: unexpected filesystem on /data" >&2
+  exit 1
+fi
+if [ "$(findmnt -n -o UUID --mountpoint /)" != "$ROOT_UUID" ]; then
+  echo "rk3588-backup: unexpected root filesystem" >&2
+  exit 1
+fi
+
+rootdev=$(findmnt -n -o SOURCE --mountpoint /)
+disk=$(lsblk -n -o PKNAME "$rootdev" | head -n1)
+case "$disk" in
+  mmcblk[0-9]*) ;;
+  *) echo "rk3588-backup: could not identify eMMC (got '$disk')" >&2; exit 1 ;;
+esac
+
+install -d -m 700 -o root -g root "$DEST"
+install -d -m 700 "$DEST/rootfs"
+
+echo "rk3588-backup: starting at $(date '+%F %T %Z')"
+
+rsync_safe() {
+  local rc=0
+  rsync -aHAX --numeric-ids --one-file-system "$@" || rc=$?
+  if [ "$rc" -eq 24 ]; then
+    echo "rk3588-backup: warning: some files vanished during the live backup" >&2
+    return 0
+  fi
+  return "$rc"
+}
+
+rsync_safe --delete \
+  --exclude=/data --exclude=/proc --exclude=/sys --exclude=/dev --exclude=/run --exclude=/tmp \
+  / "$DEST/rootfs/"
+rsync_safe --delete /boot/ "$DEST/rootfs/boot/"
+
+# Keep empty mount points for restoration.
+mkdir -p "$DEST/rootfs/data" "$DEST/rootfs/proc" "$DEST/rootfs/sys" "$DEST/rootfs/dev" "$DEST/rootfs/run" "$DEST/rootfs/tmp"
+chmod 1777 "$DEST/rootfs/tmp"
+
+META="$DEST/meta-$(date +%Y%m%d-%H%M%S)"
+install -d -m 700 "$META"
+cp -a /boot/extlinux/extlinux.conf "$META/"
+cp -a /boot/dtbs-custom "$META/"
+cp -a /etc/default/u-boot "$META/default-u-boot"
+cp -a /etc/kernel/cmdline "$META/kernel-cmdline"
+cp -a /etc/fstab "$META/"
+if [ -d /etc/netplan ]; then cp -a /etc/netplan "$META/"; fi
+mkdir -p "$META/apt.conf.d"
+cp -a /etc/apt/apt.conf.d/. "$META/apt.conf.d/"
+cp -a /usr/local/sbin/rk3588-backup "$META/"
+dpkg --get-selections > "$META/dpkg-selections.txt"
+apt-mark showhold > "$META/apt-hold.txt"
+lsblk -o NAME,SIZE,TYPE,FSTYPE,UUID,MOUNTPOINT > "$META/lsblk.txt"
+
+# Read-only copy of the first 32 MiB of the eMMC (partition table and bootloader).
+dd if="/dev/$disk" of="$DEST/emmc-boot-area.img.tmp" bs=1M count=32 iflag=fullblock status=none
+test "$(stat -c %s "$DEST/emmc-boot-area.img.tmp")" -eq 33554432
+mv -f "$DEST/emmc-boot-area.img.tmp" "$DEST/emmc-boot-area.img"
+ln -f "$DEST/emmc-boot-area.img" "$META/emmc-boot-area.img"
+(cd "$META" && sha256sum emmc-boot-area.img extlinux.conf dtbs-custom/* > SHA256SUMS)
+
+
+sync
+date +%s > "$STAMP"
+echo "rk3588-backup: completed at $(date '+%F %T %Z'); metadata in $META"

@@ -1,0 +1,5 @@
+# /etc/netplan/99-all-ports.yaml
+# Give every wired interface whose name starts with "e" (eth0, enP2p33s0, ...)
+# a DHCP address whenever a cable is plugged in, and never block boot if a port is down.
+# Written as one line so it is easy to type on the board's own console.
+network: {version: 2, ethernets: {all-wired: {match: {name: "e*"}, dhcp4: true, optional: true}}}

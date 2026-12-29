@@ -1,0 +1,8 @@
+# /etc/default/u-boot - configuration file for u-boot-update(8)
+# RK3588 board: never let package updates regenerate /boot/extlinux/extlinux.conf.
+U_BOOT_UPDATE="false"
+
+# If u-boot-update is ever run on purpose, make it point at our custom device tree
+# and keep our kernel parameters.
+U_BOOT_FDT="/boot/dtbs-custom/rk3588-bcm-ar3588rk-v3g3.dtb"
+U_BOOT_PARAMETERS="rootwait rw console=ttyS2,1500000 console=ttyFIQ0,1500000 console=tty1 cgroup_enable=cpuset cgroup_memory=1 cgroup_enable=memory pcie_aspm=off nvme_core.default_ps_max_latency_us=0"

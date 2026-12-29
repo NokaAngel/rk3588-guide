@@ -1,0 +1,4 @@
+# Lines from /etc/fstab (UUIDs replaced with placeholders)
+# Find the real values with: lsblk -o NAME,FSTYPE,UUID,MOUNTPOINT
+UUID=<ROOT-UUID> /              ext4    defaults,x-systemd.growfs    0       1
+UUID=<DATA-UUID> /data ext4 defaults,noatime,nofail,x-systemd.device-timeout=10s 0 2

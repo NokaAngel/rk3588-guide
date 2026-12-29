@@ -1,0 +1,4 @@
+// /etc/apt/apt.conf.d/05rk3588-backup
+// Back up to NVMe before package changes, at most once every 24 hours.
+// A backup failure must never block APT.
+DPkg::Pre-Invoke { "/usr/local/sbin/rk3588-backup --auto </dev/null || true"; };

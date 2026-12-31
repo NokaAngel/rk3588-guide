@@ -641,6 +641,62 @@ Both still need Rockchip's DDR (memory) initialization blob from `rkbin`. A fail
 3. Port the device tree and test a newer kernel with kexec, then Ubuntu 26.04.
 4. Mainline U-Boot using that same device tree. After that, kernel and boot updates can work like on a normal Ubuntu system.
 
+### Lessons from the first Ubuntu 26.04 / kernel 7.0 attempt (Dec 30, 2026)
+
+These notes come from the first real try at booting Ubuntu 26.04 with its generic 7.0 kernel. The attempt is still in progress, and a rebuilt image with the fixes below is being prepared.
+
+**The bootloader on the eMMC.** The board actually boots Joshua Riek's `u-boot-radxa-rk3588` (U-Boot 2017.09), the one that came with the Ubuntu 22.04 aio-3588l image. It supports `fdtoverlays` and `devicetreedir` in `extlinux.conf`, and uses these load addresses:
+
+| Variable | Address |
+| --- | --- |
+| `kernel_addr_r` | `0x00400000` |
+| `kernel_addr_c` | `0x05480000` |
+| `fdt_addr_r` | `0x08300000` |
+| `ramdisk_addr_r` | `0x0a200000` |
+
+**Maximum kernel size.** Rockchip U-Boot 2017.09 sets `CONFIG_SYS_BOOTM_LEN` to 64 MiB, and a bigger kernel fails with `Image too large: increase CONFIG_SYS_BOOTM_LEN`. The 5.10 kernel `Image` is about 50 MiB and fits. Ubuntu 26.04's generic 7.0 kernel unpacks to about 69.4 MiB, which is over the limit. Its arm64 kernel also ships as an EFI zboot image, which has to be unwrapped to a raw `Image` before U-Boot's `booti` can load it. The fixes are a smaller kernel build (such as a Rockchip-focused config) or a newer U-Boot.
+
+**ext4 features U-Boot can't read.** An ext4 filesystem made with a recent `mke2fs` (1.47) has `orphan_file` and `metadata_csum_seed` turned on, and U-Boot 2017.09 can't read it. Format boot and root filesystems with those features off, or copy the feature set of the known-good 22.04 image:
+
+```bash
+sudo mkfs.ext4 -O ^orphan_file,^metadata_csum_seed /dev/<partition>
+```
+
+This is why U-Boot skipped the SD card and couldn't boot the 26.04 root filesystem.
+
+**The SD card route.** This U-Boot's environment lists `boot_targets=usb0 mmc1 mmc0`, but in practice it still didn't boot from the SD card, most likely because of the ext4 feature issue above.
+
+**Modules the initramfs must load.** Generic distro kernels build these RK3588 drivers as modules instead of building them in:
+
+- the PMIC and its regulators (`rk8xx-spi`, `rk808-regulator`) plus fixed regulators
+- `spi-rockchip` and `gpio-rockchip`
+- the eMMC and SD host drivers (`sdhci-of-dwcmshc`, `phy-rockchip-emmc`, `dw_mmc-rockchip`)
+- Ethernet (`dwmac-rk`)
+
+The initramfs must include and load them, or the kernel can't power the storage and waits forever with a black screen and no network. Also make the initramfs panic when it can't find the root filesystem, so the `panic=` kernel argument reboots the board instead of leaving it hung.
+
+**kexec is not available on 5.10.** The 5.10 vendor kernel is built without `CONFIG_KEXEC`, so the kexec testing idea in Step 2 can't be used from the current system. New kernels have to be tested through the boot menu instead, which makes the recovery trick below and a serial console more important.
+
+**Reading the LEDs.** A solid green LED1 with a black screen and no network means Linux never reached the point of loading the Ethernet driver. LED1 shares GPIO3_B7 with the Ethernet PHY reset, so it only changes once that driver takes over the pin.
+
+**Fast recovery for `extlinux.conf` changes.** This saved a lot of time. Before editing `extlinux.conf`:
+
+1. Pad the file to a fixed size, so later edits don't move it on disk.
+2. Find its physical location on the eMMC: the extent offset from `filefrag -v` plus the partition's start sector, in 512-byte sectors.
+3. Save those raw sectors to a file.
+
+If a change stops the board from booting, put it in MaskROM mode and write back only those sectors:
+
+```bash
+sudo rkdeveloptool db <loader.bin>
+sudo rkdeveloptool wl <sector> <saved-extlinux-sectors.img>
+sudo rkdeveloptool rd
+```
+
+That takes seconds instead of restoring the whole eMMC.
+
+**Get a serial console first.** Before any more bootloader or kernel experiments, connect a serial console (a USB to TTL adapter with an FT232RL or CP2102N chip, or a Raspberry Pi 5's UART, as in Step 1). Blind testing hides where the boot stops, and every failure above would have been much quicker to diagnose with boot messages on screen.
+
 ## Example files
 
 | File | What it is |

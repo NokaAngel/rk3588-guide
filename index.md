@@ -586,7 +586,7 @@ These are ideas for the next attempt. They are not tested yet on this board, so 
 
 ### Why the kernel and bootloader are held today
 
-The board still boots with the vendor U-Boot that came with Android. That U-Boot reads `extlinux.conf`, but its boot menu does not appear on the display, and it has no automatic fallback. If the default entry fails, the only way back is a MaskROM reflash. A kernel package update could also rewrite the boot menu and drop the custom device tree. For those reasons the kernel, U-Boot and boot-menu packages are held (see [Phase 9](#phase-9-safe-updates)).
+The eMMC now runs Joshua Riek's U-Boot 2017.09 (`u-boot-radxa-rk3588`, built Aug 31 2024), the one that came with the Ubuntu 22.04 aio-3588l image, not the U-Boot that came with Android. It reads `extlinux.conf`, but its boot menu does not appear on the display, and it has no automatic fallback. If the default entry fails, the only way back is a MaskROM reflash. A kernel package update could also rewrite the boot menu and drop the custom device tree. For those reasons the kernel, U-Boot and boot-menu packages are held (see [Phase 9](#phase-9-safe-updates)).
 
 ### Step 1: A serial console
 
@@ -595,24 +595,15 @@ Almost everything below gets much safer with a serial console, because you can s
 - A USB to TTL adapter with an FTDI FT232RL or CP2102N chip, set to 3.3V. The older plain CP2102 is too slow for 1,500,000 baud.
 - A Raspberry Pi 5. Connect Pi pin 6 (GND) to board GND, Pi pin 8 (GPIO14, TX) to board RX and Pi pin 10 (GPIO15, RX) to board TX. Do not connect any power pins. Enable the serial hardware (and disable the serial login shell) in `raspi-config`, add `dtparam=uart0=on` to `/boot/firmware/config.txt`, reboot, then run `picocom -b 1500000 /dev/ttyAMA0`. A Pi on the network also lets you watch the console over SSH.
 
-### Step 2: Safe kernel updates with a hook and kexec
+### Step 2: Safe kernel updates with a hook and a fallback entry
 
 The idea is to let kernel packages update without ever switching the default boot entry blindly:
 
 1. A post-install hook in `/etc/kernel/postinst.d/` copies the new kernel and initrd into place, pairs them with the board's custom device tree from `/boot/dtbs-custom/`, and adds a new, non-default entry to `extlinux.conf`. The current working entry stays the default and stays as a fallback.
-2. The new kernel is tested with `kexec`, which starts a different kernel directly from the running system without touching the boot configuration:
-
-   ```bash
-   sudo kexec -l /boot/vmlinuz-<new> --initrd=/boot/initrd.img-<new> \
-     --dtb=/boot/dtbs-custom/rk3588-bcm-ar3588rk-v3g3.dtb \
-     --command-line="$(cat /proc/cmdline)"
-   sudo kexec -e
-   ```
-
-   If the new kernel hangs, a power cycle brings the board back on the old default kernel.
+2. The new kernel is tested by picking its entry once from the U-Boot menu over the serial console (see Step 1). Without a UART, make the new entry the default only for one test boot, keep the known-good entry right below it, and have the fast `extlinux.conf` sector backup from the lessons below ready, so a failed boot can be undone over MaskROM in seconds.
 3. Only after the new kernel passes checks (Ethernet, NVMe, GPU, NPU) is it promoted to the default entry, with the old one kept below it.
 
-Note that kexec support depends on the kernel config, so check that `/proc/sys/kernel/kexec_load_disabled` exists and is `0` before relying on it.
+Testing with `kexec` (starting a new kernel straight from the running system) is not an option here, because the 5.10 vendor kernel is built without `CONFIG_KEXEC`.
 
 ### Step 3: A newer kernel and Ubuntu 26.04
 
@@ -623,9 +614,9 @@ The 5.10 vendor kernel only gets small fixes. Real kernel updates come with movi
 | Rockchip vendor 6.1 kernel | Same code base as 5.10, so the NPU driver, Mali libraries and RKNN/RKLLM tools should carry over | Still a vendor kernel with limited long-term updates |
 | Mainline kernel | Long-term upstream updates, open source Mali driver (panthor) with Vulkan through Mesa | The vendor RKNN NPU tools do not run on it, and the newer open source NPU driver is less mature. The device tree has to be written in upstream style |
 
-Either way, the fixes from this guide must be carried into the new device tree: the Ethernet PHY reset on gpio3 PB7 without the LED1 heartbeat, PCIe Gen3 on the NVMe controller, the DisplayPort and eDP outputs, and the regulators. Test the new kernel with the kexec method above before making it the default.
+Either way, the fixes from this guide must be carried into the new device tree: the Ethernet PHY reset on gpio3 PB7 without the LED1 heartbeat, PCIe Gen3 on the NVMe controller, the DisplayPort and eDP outputs, and the regulators. Test the new kernel with the fallback entry method above before making it the default.
 
-### Step 4: Replacing the vendor U-Boot
+### Step 4: Replacing the current U-Boot
 
 You do not have to write a bootloader from scratch. You build an existing U-Boot with a configuration for this board:
 
@@ -637,8 +628,8 @@ Both still need Rockchip's DDR (memory) initialization blob from `rkbin`. A fail
 ### Suggested order
 
 1. Serial console.
-2. Kernel update hook and kexec testing on the current 5.10 kernel.
-3. Port the device tree and test a newer kernel with kexec, then Ubuntu 26.04.
+2. Kernel update hook and fallback entry testing on the current 5.10 kernel.
+3. Port the device tree and test a newer kernel through a fallback entry, then Ubuntu 26.04.
 4. Mainline U-Boot using that same device tree. After that, kernel and boot updates can work like on a normal Ubuntu system.
 
 ### Lessons from the first Ubuntu 26.04 / kernel 7.0 attempt (Dec 30, 2026)
@@ -675,7 +666,7 @@ This is why U-Boot skipped the SD card and couldn't boot the 26.04 root filesyst
 
 The initramfs must include and load them, or the kernel can't power the storage and waits forever with a black screen and no network. Also make the initramfs panic when it can't find the root filesystem, so the `panic=` kernel argument reboots the board instead of leaving it hung.
 
-**kexec is not available on 5.10.** The 5.10 vendor kernel is built without `CONFIG_KEXEC`, so the kexec testing idea in Step 2 can't be used from the current system. New kernels have to be tested through the boot menu instead, which makes the recovery trick below and a serial console more important.
+**kexec is not available on 5.10.** The 5.10 vendor kernel is built without `CONFIG_KEXEC`, so kexec can't be used to test new kernels from the current system. New kernels have to be tested through the boot menu instead, which makes the recovery trick below and a serial console more important.
 
 **Reading the LEDs.** A solid green LED1 with a black screen and no network means Linux never reached the point of loading the Ethernet driver. LED1 shares GPIO3_B7 with the Ethernet PHY reset, so it only changes once that driver takes over the pin.
 

@@ -510,7 +510,7 @@ After updating, restart with a cold power cycle: `sudo poweroff`, unplug the pow
 | NVMe missing after a warm reboot | The slot has no `vpcie3v3` regulator, so the drive is not reset | Cold power cycle |
 | `pci=nomsi` | Did not help the NVMe and slowed the onboard Ethernet | Do not use it |
 | U-Boot menu not visible | Menu does not show on the monitor | Only use boot changes that cannot stop the board booting, keep MaskROM recovery ready |
-| USB 3 hub reconnects periodically | Not resolved yet. A Genesys Logic USB 3 hub disconnects and reconnects now and then. | Open issue |
+| USB 3 hub reconnects periodically | A Genesys Logic USB 3 hub disconnected and reconnected now and then. | Resolved on Ubuntu 26.04: USB 3 controller quirks (`snps,parkmode-disable-ss-quirk`, `snps,dis-u1-entry-quirk`, `snps,dis-u2-entry-quirk`), a udev rule setting `power/control=on`, and `usbcore.quirks=05e3:0620:k`. 0 drops, stable at 5 Gbps. See [Ubuntu 26.04 LTS on the mainline 7.0 kernel: it works (Jan 1, 2027)](#ubuntu-2604-lts-on-the-mainline-70-kernel-it-works-jan-1-2027) |
 
 Other lessons:
 
@@ -569,14 +569,14 @@ If Ubuntu boots but its configuration is broken, the backups in `/data/backup` h
 | NPU | Working, RKNPU 0.9.6, RKNN runtime 2.3.2, RKLLM runtime 1.1.4 |
 | Updates | 262 updates applied, boot packages held, automatic security updates on, backups to NVMe |
 | M.2 Wi-Fi slot | Not tested, no card installed. Controller reports no link, which is expected with an empty slot. |
-| USB 3 hub | Known issue: periodic reconnects |
+| USB 3 hub | Periodic reconnects, resolved on Ubuntu 26.04 (0 drops, stable at 5 Gbps). See [Ubuntu 26.04 LTS on the mainline 7.0 kernel: it works (Jan 1, 2027)](#ubuntu-2604-lts-on-the-mainline-70-kernel-it-works-jan-1-2027) |
 | SD card boot | Does not work on this board |
 | HDMI | Disabled in the board's device tree |
 
 ## Next steps
 
 - Install a Wi-Fi card. The RTL8852BE that Android was set up for is the safest choice. This kernel does not include its driver, so it will need to be added.
-- Investigate the USB 3 hub reconnects.
+- ~~Investigate the USB 3 hub reconnects.~~ Fixed on Ubuntu 26.04, see [Ubuntu 26.04 LTS on the mainline 7.0 kernel: it works (Jan 1, 2027)](#ubuntu-2604-lts-on-the-mainline-70-kernel-it-works-jan-1-2027).
 - Try RKLLM language models on the NPU.
 - Consider a DHCP reservation on the router so the board keeps the same address.
 - Make kernel and bootloader updates safe, and move to a newer kernel. See [Future work](#future-work-kernel-and-bootloader-updates).
@@ -638,7 +638,7 @@ Both still need Rockchip's DDR (memory) initialization blob from `rkbin`. A fail
 
 ### Lessons from the first Ubuntu 26.04 / kernel 7.0 attempt (Dec 30, 2026)
 
-These notes come from the first real try at booting Ubuntu 26.04 with its generic 7.0 kernel. The attempt is still in progress, and a rebuilt image with the fixes below is being prepared.
+These notes come from the first real try at booting Ubuntu 26.04 with its generic 7.0 kernel. **Update (Jan 1, 2027):** the attempt succeeded. See [Ubuntu 26.04 LTS on the mainline 7.0 kernel: it works (Jan 1, 2027)](#ubuntu-2604-lts-on-the-mainline-70-kernel-it-works-jan-1-2027) for the working setup, every fix, and benchmarks.
 
 **The bootloader on the eMMC.** The board actually boots Joshua Riek's `u-boot-radxa-rk3588` (U-Boot 2017.09), the one that came with the Ubuntu 22.04 aio-3588l image. It supports `fdtoverlays` and `devicetreedir` in `extlinux.conf`, and uses these load addresses:
 
@@ -649,7 +649,7 @@ These notes come from the first real try at booting Ubuntu 26.04 with its generi
 | `fdt_addr_r` | `0x08300000` |
 | `ramdisk_addr_r` | `0x0a200000` |
 
-**Maximum kernel size.** Rockchip U-Boot 2017.09 sets `CONFIG_SYS_BOOTM_LEN` to 64 MiB, and a bigger kernel fails with `Image too large: increase CONFIG_SYS_BOOTM_LEN`. The 5.10 kernel `Image` is about 50 MiB and fits. Ubuntu 26.04's generic 7.0 kernel unpacks to about 69.4 MiB, which is over the limit. Its arm64 kernel also ships as an EFI zboot image, which has to be unwrapped to a raw `Image` before U-Boot's `booti` can load it. The fixes are a smaller kernel build (such as a Rockchip-focused config) or a newer U-Boot.
+**Maximum kernel size (corrected Jan 1, 2027).** Rockchip U-Boot 2017.09 sets `CONFIG_SYS_BOOTM_LEN` to 64 MiB, and a kernel over that size fails with `Image too large: increase CONFIG_SYS_BOOTM_LEN`. Ubuntu 26.04's generic 7.0 kernel `Image` is about 69.4 MiB, so on Dec 30 we expected to need a smaller kernel or a newer U-Boot. On further investigation, that limit does not apply to the `extlinux.conf` (sysboot) boot path this U-Boot uses for the kernel. The stock Ubuntu generic 7.0 kernel boots unmodified, with no recompression and no custom kernel build, and normal kernel packages work.
 
 **ext4 features U-Boot can't read.** An ext4 filesystem made with a recent `mke2fs` (1.47) has `orphan_file` and `metadata_csum_seed` turned on, and U-Boot 2017.09 can't read it. Format boot and root filesystems with those features off, or copy the feature set of the known-good 22.04 image:
 
@@ -720,6 +720,8 @@ Ubuntu 26.04 LTS now runs on this board with Ubuntu's generic 7.0 kernel. This s
 
 2. **Custom initrd.** We built a custom initrd containing all the required kernel modules (see the lessons from the first attempt above), then protected it so package updates would not regenerate it and overwrite it. The protection combines `update_initramfs=no` in `/etc/initramfs-tools/update-initramfs.conf`, `dpkg` diversions on the tools and hooks that rebuild the initrd, holds on the kernel packages, and APT pins on `flash-kernel`, `u-boot-menu` and GRUB.
 
+   **Stock kernel.** The stock Ubuntu generic 7.0 kernel (about 69.4 MiB `Image`) boots as is through `extlinux.conf`. U-Boot's 64 MiB `CONFIG_SYS_BOOTM_LEN` limit does not apply on that boot path, so no recompression or custom kernel was needed. The kernel packages are held only to protect the custom initrd.
+
 3. **File ownership.** The first root filesystem build had wrong file ownership, which broke SSH. We corrected the owners, groups and permissions, and created the filesystem in a single `fakeroot` session so that everything was preserved.
 
 4. **Display clock on DP1.** At first there was no picture. V0PLL stayed at 24 MHz, and the display clock sourced from it was stuck there too. We reparented `DCLK_VOP2_SRC` to GPLL (1188 MHz). In the working device tree, the `&vop` node no longer sets `assigned-clock-parents = <&cru PLL_V0PLL>;`. DP1 now works at 1920x1080 and 60 Hz.
@@ -756,7 +758,7 @@ Ubuntu 26.04 LTS now runs on this board with Ubuntu's generic 7.0 kernel. This s
    };
    ```
 
-   The Genesys Logic GL3523 USB 3 hub (`05e3:0620`) was still dropping out: we counted 72 reconnects. This is the USB hub problem listed as unresolved in the troubleshooting table above. Three changes together fixed it:
+   The Genesys Logic GL3523 USB 3 hub (`05e3:0620`) was still dropping out: we counted 72 reconnects. This is the USB hub problem from the troubleshooting table above. Three changes together fixed it:
 
    - Device tree quirks on the USB 3 controller:
 

@@ -1,0 +1,6 @@
+# /etc/udev/rules.d/99-usb-hub-power.rules
+# RK3588, Ubuntu 26.04: keep the Genesys Logic GL3523 USB 3 hub (05e3:0620)
+# and the xHCI root hubs out of runtime power saving.
+# Reconstructed from the documented fix; the original file was not available.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="05e3", ATTR{idProduct}=="0620", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1d6b", ATTR{product}=="*xHCI Host Controller*", TEST=="power/control", ATTR{power/control}="on"

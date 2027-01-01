@@ -31,6 +31,7 @@ Example configuration files are in the [`configs/`](configs/) folder.
 - [Current status](#current-status)
 - [Next steps](#next-steps)
 - [Future work: kernel and bootloader updates](#future-work-kernel-and-bootloader-updates)
+- [Ubuntu 26.04 LTS on the mainline 7.0 kernel: it works (Jan 1, 2027)](#ubuntu-2604-lts-on-the-mainline-70-kernel-it-works-jan-1-2027)
 - [Example files](#example-files)
 
 ## The board
@@ -579,10 +580,13 @@ If Ubuntu boots but its configuration is broken, the backups in `/data/backup` h
 - Try RKLLM language models on the NPU.
 - Consider a DHCP reservation on the router so the board keeps the same address.
 - Make kernel and bootloader updates safe, and move to a newer kernel. See [Future work](#future-work-kernel-and-bootloader-updates).
+- The move to Ubuntu 26.04 LTS is now done. See [Ubuntu 26.04 LTS on the mainline 7.0 kernel: it works (Jan 1, 2027)](#ubuntu-2604-lts-on-the-mainline-70-kernel-it-works-jan-1-2027).
 
 ## Future work: kernel and bootloader updates
 
 These are ideas for the next attempt. They are not tested yet on this board, so treat them as a plan, not a recipe.
+
+**Update (Jan 1, 2027):** the move to Ubuntu 26.04 LTS on kernel 7.0 is now done. See [Ubuntu 26.04 LTS on the mainline 7.0 kernel: it works (Jan 1, 2027)](#ubuntu-2604-lts-on-the-mainline-70-kernel-it-works-jan-1-2027).
 
 ### Why the kernel and bootloader are held today
 
@@ -687,6 +691,169 @@ sudo rkdeveloptool rd
 That takes seconds instead of restoring the whole eMMC.
 
 **Get a serial console first.** Before any more bootloader or kernel experiments, connect a serial console (a USB to TTL adapter with an FT232RL or CP2102N chip, or a Raspberry Pi 5's UART, as in Step 1). Blind testing hides where the boot stops, and every failure above would have been much quicker to diagnose with boot messages on screen.
+
+## Ubuntu 26.04 LTS on the mainline 7.0 kernel: it works (Jan 1, 2027)
+
+Ubuntu 26.04 LTS now runs on this board with Ubuntu's generic 7.0 kernel. This section picks up after the [first attempt](#lessons-from-the-first-ubuntu-2604--kernel-70-attempt-dec-30-2026) and records the fixes that made it work, followed by the benchmark results.
+
+### Setup
+
+| Item | Details |
+| --- | --- |
+| Board | BCM AR3588RK, Rockchip RK3588, 8 GB RAM, 29.1 GB eMMC, NVMe slot |
+| OS | Ubuntu 26.04.1 LTS |
+| Kernel | `7.0.0-56-generic` |
+| Boot | From eMMC through `extlinux.conf` |
+| Flashing | MaskROM, using `rkdeveloptool` and `rk3588_spl_loader_v1.15.113.bin` (see [Recovery](#recovery-restoring-over-maskrom)) |
+
+**Flashing tip:** the Rockchip tools worked better on Ubuntu than on Windows. For flashing, plug into a USB port on the rear of the PC, the ones directly on the motherboard, and use a short cable.
+
+### What we had to do
+
+1. **Filesystem features.** We created the ext4 root filesystem without `orphan_file` and `metadata_csum_seed`, because the older U-Boot and initrd could not handle them:
+
+   ```bash
+   sudo mkfs.ext4 -O ^orphan_file,^metadata_csum_seed /dev/<partition>
+   ```
+
+   Formatting erases the partition. Always check the device name first.
+
+2. **Custom initrd.** We built a custom initrd containing all the required kernel modules (see the lessons from the first attempt above), then protected it so package updates would not regenerate it and overwrite it. The protection combines `update_initramfs=no` in `/etc/initramfs-tools/update-initramfs.conf`, `dpkg` diversions on the tools and hooks that rebuild the initrd, holds on the kernel packages, and APT pins on `flash-kernel`, `u-boot-menu` and GRUB.
+
+3. **File ownership.** The first root filesystem build had wrong file ownership, which broke SSH. We corrected the owners, groups and permissions, and created the filesystem in a single `fakeroot` session so that everything was preserved.
+
+4. **Display clock on DP1.** At first there was no picture. V0PLL stayed at 24 MHz, and the display clock sourced from it was stuck there too. We reparented `DCLK_VOP2_SRC` to GPLL (1188 MHz). In the working device tree, the `&vop` node no longer sets `assigned-clock-parents = <&cru PLL_V0PLL>;`. DP1 now works at 1920x1080 and 60 Hz.
+
+5. **Second DisplayPort output (eDP0).** In Linux 7.0, the `analogix` driver defers probing forever if a `dp-connector` bridge is wired to `edp0_out`. We left `edp0_out` unconnected and put the hotplug pin directly on `&edp0`:
+
+   ```dts
+   &edp0 {
+   	pinctrl-names = "default";
+   	pinctrl-0 = <&edp0_hpd>;
+   	hpd-gpios = <&gpio1 RK_PA5 GPIO_ACTIVE_HIGH>;
+   	status = "okay";
+   };
+   ```
+
+   A small C daemon polls the hotplug pin every 5 seconds and triggers detection. It replaced a shell loop that used about 20 minutes of CPU time in 35 hours. The C daemon uses about 0.1 seconds of CPU time per hour.
+
+6. **USB.** In the mainline device tree, the USB PHY child ports are disabled by default, so enabling only the parent PHY is not enough. We enabled `u2phy1_otg`, `u2phy2_host` and `u2phy3_host`, connected each to the `vcc5v0_host` regulator, and enabled `usb_host2_xhci`:
+
+   ```dts
+   &u2phy1_otg {
+   	phy-supply = <&vcc5v0_host>;
+   	status = "okay";
+   };
+
+   &u2phy2_host {
+   	phy-supply = <&vcc5v0_host>;
+   	status = "okay";
+   };
+
+   &u2phy3_host {
+   	phy-supply = <&vcc5v0_host>;
+   	status = "okay";
+   };
+   ```
+
+   The Genesys Logic GL3523 USB 3 hub (`05e3:0620`) was still dropping out: we counted 72 reconnects. This is the USB hub problem listed as unresolved in the troubleshooting table above. Three changes together fixed it:
+
+   - Device tree quirks on the USB 3 controller:
+
+     ```dts
+     &usb_host2_xhci {
+     	dr_mode = "host";
+     	snps,parkmode-disable-ss-quirk;
+     	snps,dis-u1-entry-quirk;
+     	snps,dis-u2-entry-quirk;
+     	status = "okay";
+     };
+     ```
+
+   - A udev rule that sets `power/control=on` for `05e3:0620` and for the xHCI root hubs, so they do not go into runtime power saving.
+   - The kernel argument `usbcore.quirks=05e3:0620:k` on the `append` line in `extlinux.conf`.
+
+   **Result:** 0 drops, stable at 5 Gbps.
+
+7. **GPU.** The mainline `panthor` driver needs Mali firmware, which Ubuntu 26.04 puts in `linux-firmware-misc`. Both `panthor` and the newer `tyr` driver match this GPU, so we blacklisted `tyr`:
+
+   ```bash
+   sudo apt update
+   sudo apt install -y linux-firmware-misc
+   echo 'blacklist tyr' | sudo tee /etc/modprobe.d/blacklist-tyr.conf
+   ```
+
+8. **Audio.** The ES8388 codec uses a `simple-audio-card`. Playback worked, but recording failed with `clear failed, reset txrx`. The bit clock and frame clock masters were set to the codec. We changed both to the CPU's I2S controller (`i2s0_8ch`), because I2S0 uses `trcm-sync-tx-only`:
+
+   ```dts
+   simple-audio-card,bitclock-master = <&i2s0_cpu>;
+   simple-audio-card,frame-master = <&i2s0_cpu>;
+
+   i2s0_cpu: simple-audio-card,cpu {
+   	sound-dai = <&i2s0_8ch>;
+   };
+
+   simple-audio-card,codec {
+   	sound-dai = <&es8388>;
+   	system-clock-frequency = <12288000>;
+   };
+   ```
+
+   We then saved the ALSA mixer settings as defaults.
+
+9. **SD card power and hardware RNG.** We added `enable-active-high` to the SD card's 3.3 V regulator, `vcc_3v3_sd_s0`. We disabled the hardware random number generator node (`/rng@fe378000`), because it was broken: the board's firmware does not provide the reset support that the mainline driver needs.
+
+10. **Stock Ubuntu setup.** We installed `ubuntu-minimal`, `ubuntu-standard`, `ubuntu-server`, `landscape-common`, `update-notifier-common` and `motd-news-config`, and set up the stock `/etc/issue` and MOTD. We also made the boot process quiet and limited kernel messages on the console in `/etc/sysctl.d/`:
+
+    ```text
+    kernel.printk = 3 4 1 3
+    ```
+
+    The full kernel log is still available with `dmesg` and `journalctl -k`.
+
+11. **Keeping fallbacks.** Every device tree change got its own new DTB and its own new `extlinux.conf` entry, and the older entries stayed as fallbacks. For example, `full-v2` added the audio and USB stability fixes without overwriting `full-v1`. U-Boot does not fall back automatically on this board, so the fast `extlinux.conf` sector backup from the lessons above is still worth keeping.
+
+### Benchmarks (Jan 1, 2027)
+
+| Component | Details | Result |
+| --- | --- | --- |
+| NPU | Out-of-tree `rknpu` 0.9.8, RKNN runtime 2.3.2 | ResNet18 classified the test image correctly as a space shuttle (99.97%). About 17.5 to 17.9 ms per inference on each of the 3 cores. |
+| GPU | `panthor`, Mali-G610 MC4, Mesa 26.2.4, OpenGL ES 3.1, Vulkan 1.4 | Offscreen 1024x1024 render: about 96.9 FPS |
+| CPU | All 8 cores under a stress test, no fan | Idle 45 to 47 C, peak 53 C, no throttling |
+| NVMe | PCIe Gen3 x4 | Reads about 1.7 to 2.9 GB/s (`hdparm`: 1846 MB/s) |
+| Ethernet | Built-in port | 1 Gbps, full duplex |
+
+The NPU works with Rockchip's RKNN tools because this setup uses Rockchip's `rknpu` driver as an out-of-tree module, in place of the mainline `rocket` driver.
+
+**Video decoding**
+
+We tested hardware decoding with GStreamer and `v4l2codecs`, and checked the output against software decoding.
+
+| Codec | 1080p | 4K | 8K |
+| --- | --- | --- | --- |
+| HEVC (hardware, rkvdec) | 328 FPS | 219 FPS | 49 FPS |
+| H.264 (hardware, rkvdec) | 257 FPS | 102 FPS | No result recorded |
+| H.264 (hardware, Hantro) | 106 FPS | Not supported (Hantro stops at 1920x1088) | Not supported |
+| AV1 (hardware) | No result recorded | 93 FPS | Not supported (maximum 4096x2304) |
+| VP8 (hardware) | 127 FPS | No result recorded | No result recorded |
+| VP9 (software only) | No result recorded | 65 FPS | 19 FPS |
+
+Mainline 7.0 has no hardware VP9 decoder, so VP9 falls back to software. For a 10-second 1080p clip, hardware decoding used about 1 second of CPU time, compared with about 24 seconds for software decoding.
+
+**Video encoding**
+
+| Codec | 1080p | 4K | 8K |
+| --- | --- | --- | --- |
+| JPEG (hardware, Hantro) | 69 FPS | 17 FPS | 4.4 FPS |
+
+Mainline 7.0 only exposes the Hantro JPEG encoder. It has no hardware H.264 or HEVC encoding, which requires the Rockchip vendor kernel and MPP. The kernel also ignores 3 extra encoder cores, because it has no multi-core encoder support.
+
+### Known gaps and untested hardware
+
+- The onboard EEPROM does not respond. Nothing answers on I2C3 at addresses `0x50` to `0x57`.
+- The microphone input has not been verified with a real microphone.
+- Mainline 7.0 lacks hardware VP9 decoding and hardware H.264 and HEVC encoding.
+- Not tested yet on 26.04: a Wi-Fi card, an SD card, and the second Ethernet port (Realtek RTL8111) with a cable connected.
 
 ## Example files
 

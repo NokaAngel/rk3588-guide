@@ -1,0 +1,28 @@
+Architectures: arm64 all
+Codename: stable
+Components: main
+Date: Fri, 01 Jan 2027 19:39:03 +0000
+Description: RK3588 board support packages for BCM AR3588RK
+Label: RK3588 Board
+Origin: RK3588 Board
+Suite: stable
+MD5Sum:
+ ad7df037f32712c43a6060974a739b25              809 main/binary-all/Packages
+ a715c4c58611dc498dce0849daae32b8              551 main/binary-all/Packages.gz
+ 735a5fb7b087ed4e2cc90560ea194f77             1916 main/binary-arm64/Packages
+ 127ffd5de7a4f721e1569beeb35b4141             1056 main/binary-arm64/Packages.gz
+SHA1:
+ 193c174d84b1644dc5e3be50fd1b798410de526c              809 main/binary-all/Packages
+ a75a8c10b9c2ffd5ede2e8f915e4702ec46d3f95              551 main/binary-all/Packages.gz
+ f8058d7e34ccc40341c2fb5e8c9e3432369e9570             1916 main/binary-arm64/Packages
+ 43d1d1e4f0c917d3469fc5a43d94c19719aaf5ec             1056 main/binary-arm64/Packages.gz
+SHA256:
+ fc1a7106bfba4db689772c3a8133d6a5bc1ece469913e7bec1d1e1711ba88cc8              809 main/binary-all/Packages
+ 523fed67547df91bcb47a6892bbbf82fe1211999b347af021559d46a216617b9              551 main/binary-all/Packages.gz
+ e79de9d10a8a08535c260b95eeb86e3f11d7175d6c232a1d2542c31f88faa46f             1916 main/binary-arm64/Packages
+ 586dde1c9f7e4681a7dcba112e7fca34e0f4f9a90253553b11616de17b121403             1056 main/binary-arm64/Packages.gz
+SHA512:
+ 9150bed4388ff0324b34686ee6b634201d4e8b3b3208eb0e1d6d9d7b2eaab603255b39889a5aef8eeb78f8a15f2b4af55751f73b105ab97efcbc766ac0c0eaf0              809 main/binary-all/Packages
+ e182187253442bd3bbb8fe23e78cbd7762dda8555ac0be5bdf9b69cb139781ceea7f3dcd84451cd27038c2c9876948af22c30803863e2ed6abf2988326280f1b              551 main/binary-all/Packages.gz
+ d8112796ea917c99a672e93f53fe92c94fdf90745f36c98a580ca6fad6ba0e8f0d17a2127afe584c0d3a13688b177bc852dc6d09b91f171c0bfbdfe562d8edf2             1916 main/binary-arm64/Packages
+ 2b5431c9869846b5bd3b7bfeceef9dcbbaea361b17d531124dea490b34d9e96dfbc30282ae158978bf2bff5e9d9536069bf3845759664f7f341ce113239c53c8             1056 main/binary-arm64/Packages.gz

@@ -26,6 +26,7 @@ Example configuration files are in the [`configs/`](configs/) folder and listed 
 - [Serial console](#serial-console)
 - [Recovery: restoring over MaskROM](#recovery-restoring-over-maskrom)
 - [Safe updates](#safe-updates)
+- [Updates](#updates)
 - [FAQ](#faq)
 - [The journey: how we got here](#the-journey-how-we-got-here)
 - [Example files](#example-files)
@@ -43,7 +44,7 @@ Status of the board on Ubuntu 26.04.1 LTS with kernel `7.0.0-56-generic`, as of 
 | Built-in Ethernet | Working at 1 Gbps, full duplex |
 | SSH | Working |
 | M.2 NVMe | Working at PCIe Gen3 x4 |
-| GPU (Mali-G610 MC4) | Working with `panthor`, OpenGL ES 3.1 and Vulkan 1.4 |
+| GPU (Mali-G610 MC4) | Working with `panthor`: OpenGL 3.1, OpenGL ES 3.1, OpenCL 3.0 (Rusticl) and Vulkan 1.4 (`panvk`). No fp64; OpenGL ES 3.2 (`libmali`) is not available on Mesa |
 | NPU | Working with the out-of-tree `rknpu` 0.9.8 driver and RKNN runtime 2.3.2 |
 | Audio playback | Working (ES8388) |
 | Audio recording | Fixed in the device tree. See [fix 8](#8-audio) |
@@ -166,7 +167,13 @@ The shortest path to a working Ubuntu 26.04 board. Each step links to the detail
 
 4. **First boot.** Unplug USB, connect Ethernet and a DisplayPort monitor, and power on. Log in with the stock default `ubuntu` / `ubuntu` and set a new password when asked.
 
-5. **Post-install steps** for the GPU, on the board:
+5. **Post-install steps** on the board. The easiest way is to install `rk3588-board-support` using the one-line command in [Updates](#updates). It installs the USB, display and audio configuration, the driver blacklists and the OpenCL userspace. Then install the GPU firmware:
+
+   ```bash
+   sudo apt install -y linux-firmware-misc
+   ```
+
+   To set up the GPU manually instead:
 
    ```bash
    sudo apt update
@@ -281,7 +288,7 @@ In the mainline device tree, the USB PHY child ports are disabled by default, so
 
 #### 7. GPU
 
-The mainline `panthor` driver needs Mali firmware, which Ubuntu 26.04 puts in `linux-firmware-misc`. Both `panthor` and the newer `tyr` driver match this GPU, so we blacklisted `tyr`:
+The mainline `panthor` driver needs Mali firmware, which Ubuntu 26.04 puts in `linux-firmware-misc`. Both `panthor` and the newer `tyr` driver match this GPU, so we blacklisted `tyr`. Installing `rk3588-board-support` ([Updates](#updates)) sets this blacklist and installs the OpenCL userspace. To do the GPU setup manually:
 
    ```bash
    sudo apt update
@@ -332,7 +339,8 @@ Every device tree change got its own new DTB and its own new `extlinux.conf` ent
 | Component | Details | Result |
 | --- | --- | --- |
 | NPU | Out-of-tree `rknpu` 0.9.8, RKNN runtime 2.3.2 | ResNet18 classified the test image correctly as a space shuttle (99.97%). About 17.5 to 17.9 ms per inference on each of the 3 cores. |
-| GPU | `panthor`, Mali-G610 MC4, Mesa 26.2.4, OpenGL ES 3.1, Vulkan 1.4 | Offscreen 1024x1024 render: about 96.9 FPS |
+| GPU | `panthor`, Mali-G610 MC4, Mesa 26.2.4; OpenGL 3.1, OpenGL ES 3.1, Vulkan 1.4 (`panvk`, 178 extensions) | Offscreen 1024x1024 render: about 96.9 FPS |
+| GPU compute | OpenCL 3.0 on Mali-G610 via Rusticl (enabled by default in Mesa, no `RUSTICL_ENABLE` needed); Vulkan compute; no fp64 | OpenCL: 172.5 GFLOP/s fp32, compared with 9.0 GFLOP/s on one CPU thread. Vulkan compute: 171.5 GFLOP/s |
 | CPU | All 8 cores under a stress test, no fan | Idle 45 to 47 C, peak 53 C, no throttling |
 | NVMe | PCIe Gen3 x4 | Reads about 1.7 to 2.9 GB/s (`hdparm`: 1846 MB/s) |
 | Ethernet | Built-in port | 1 Gbps, full duplex |
@@ -403,6 +411,15 @@ Check which driver is bound first:
 ```bash
 readlink /sys/bus/platform/devices/fb000000.gpu/driver
 ```
+
+Check OpenCL and Vulkan with:
+
+```bash
+clinfo
+vulkaninfo --summary
+```
+
+`clinfo` is installed with `rk3588-board-support`. If `vulkaninfo` is missing, install it with `sudo apt install -y vulkan-tools`.
 
 **CPU stress and temperatures.** The CPU test was 60 seconds of `stress-ng` on all 8 cores, with verification on. For example:
 
@@ -718,6 +735,67 @@ sudo apt-get -y -o Dpkg::Options::=--force-confold dist-upgrade
 
 After updating, restart with a cold power cycle: `sudo poweroff`, unplug the power for a few seconds, then plug it back in.
 
+## Updates
+
+The signed RK3588 Board APT repository provides board-support updates for the BCM AR3588RK through Ubuntu's normal package tools. Install it with:
+
+```bash
+(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && curl -fsSL -o "$d/rk3588-apt-source.deb" https://nokaangel.github.io/rk3588-guide/apt/pool/main/r/rk3588-apt-source/rk3588-apt-source_1.0.0_all.deb && sudo apt install -y "$d/rk3588-apt-source.deb" && sudo apt update && sudo apt install -y rk3588-board-support)
+```
+
+This first installs `rk3588-apt-source`, which adds the repository and its public signing key, and then installs `rk3588-board-support`. The signing key fingerprint is `BD04 E71C A987 C772 1798 46EF F2E5 6ACA A141 15D0`.
+
+When a new version is published, check for updates and install them:
+
+```bash
+sudo apt update
+apt list --upgradable
+sudo apt upgrade
+```
+
+The `rk3588-board-support` package installs the device tree, the USB 3 hub power rule, driver blacklists for `tyr` and `rocket`, audio defaults and the eDP display watcher. It also pulls in the OpenCL and Vulkan userspace through its dependencies and recommended packages. OpenCL uses Ubuntu's `mesa-opencl-icd` package (Mesa's Rusticl driver) and needs no custom configuration files. The package restores its audio settings only if no saved ALSA state exists. It never changes the kernel, the initrd, kernel holds, APT pins, partitions or U-Boot, and it never reboots the board.
+
+### Device tree boot entries
+
+When the packaged device tree differs from the one used by the current default boot entry, the package installs it under a versioned name in `/boot/dtbs-custom/` and adds a new entry, such as `rk3588bsp-1.0.1`, directly after the current default. The current entry stays the default because this board's U-Boot has no automatic fallback. If the device tree is identical, no new entry is added. This is the case for version 1.0.0 on a board already using the final full-v2 device tree.
+
+Both `/boot/extlinux/extlinux.conf` and `/extlinux/extlinux.conf` are backed up and updated together. If only one exists, only that one is updated. If they differ, the package updates `/boot/extlinux/extlinux.conf`, leaves `/extlinux/extlinux.conf` unchanged and prints a warning. Existing entries are never deleted.
+
+To make a new entry the default, edit both files and change the `default` line to the new label, for example `default rk3588bsp-1.0.1`. To let future updates switch the default automatically, set the following in `/etc/default/rk3588-board-support`:
+
+```text
+RK3588_BSP_SET_DEFAULT=yes
+```
+
+With that setting, the new entry is placed above the previous default, which remains directly below it as a manual fallback. The boot configuration is replaced atomically, so its location on disk may change. Record the physical sectors and save a new [fast recovery backup](#fast-recovery-for-extlinuxconf-changes) after any update that changes `extlinux.conf`.
+
+### Switching an existing eDP watcher to the packaged service
+
+If `/etc/systemd/system/rk3588-edp-hpd.service` already exists, it overrides the packaged service. The package leaves the existing service and its binary alone. To switch to the packaged version:
+
+```bash
+sudo systemctl stop rk3588-edp-hpd.service
+sudo systemctl disable rk3588-edp-hpd.service
+sudo mkdir -p /var/backups/rk3588-board-support
+sudo mv /etc/systemd/system/rk3588-edp-hpd.service /var/backups/rk3588-board-support/rk3588-edp-hpd.service.old
+sudo systemctl daemon-reload
+sudo systemctl enable --now rk3588-edp-hpd.service
+```
+
+After confirming that the display works, remove the old binary with `sudo rm /usr/local/sbin/rk3588-edp-hpd`.
+
+### Removing the packages
+
+```bash
+sudo apt remove rk3588-board-support
+```
+
+Use `sudo apt purge rk3588-board-support rk3588-apt-source` to remove both packages and their configuration files. Neither removing nor purging edits the boot configuration or deletes device trees in `/boot/dtbs-custom/`, since the board may still boot from them. If you switched from the manually installed eDP watcher and want to go back to it, restore the saved service from `/var/backups/rk3588-board-support/` after removing the package. Keep the old `/usr/local/sbin/rk3588-edp-hpd` binary if you plan to do this.
+
+### Publishing updates
+
+New versions are published by rebuilding and signing the repository on the maintainer's own system. The private signing key is kept off GitHub. Only the signed packages, repository metadata and public key go into the `apt/` folder of this guide's repository. Boards see the new version at the next `sudo apt update`.
+
 ## FAQ
 
 **Can I use the vendor kernel instead of mainline?**
@@ -727,6 +805,14 @@ Yes. Ubuntu 22.04 with the 5.10 vendor kernel worked well on this board (see [Th
 **Why is there no hardware H.264 or HEVC encoding, and no VP9 decoding?**
 
 Mainline 7.0 only exposes the Hantro JPEG encoder, and it has no hardware VP9 decoder, so VP9 falls back to software. Hardware H.264 and HEVC encoding requires the Rockchip vendor kernel and MPP. The kernel also ignores 3 extra encoder cores, because it has no multi-core encoder support.
+
+**How do I get board-support updates?**
+
+Install `rk3588-board-support` from the signed APT repository, then use `sudo apt update && sudo apt upgrade`. The package also installs the OpenCL userspace. A new device tree is added as a separate boot entry and does not become the default unless you choose it. See [Updates](#updates).
+
+**Does OpenCL work on Ubuntu 26.04?**
+
+Yes. Mesa's Rusticl provides OpenCL 3.0 on the Mali-G610 and is enabled by default, so `RUSTICL_ENABLE` is not needed. Mesa does not provide fp64 compute or OpenGL ES 3.2, which was previously available through `libmali`. See [Benchmarks](#benchmarks-jan-1-2027).
 
 **Can I update the kernel safely?**
 

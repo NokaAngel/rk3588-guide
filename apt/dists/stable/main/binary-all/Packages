@@ -1,0 +1,17 @@
+Package: rk3588-apt-source
+Architecture: all
+Version: 1.0.0
+Priority: optional
+Section: misc
+Maintainer: NokaAngel <20268209+NokaAngel@users.noreply.github.com>
+Installed-Size: 5
+Filename: pool/main/r/rk3588-apt-source/rk3588-apt-source_1.0.0_all.deb
+Size: 2640
+MD5sum: 0a84eb8f9e4d60898fdc489b749e00c1
+SHA1: e25910af82e0175aa3099cbcb54743756e21991e
+SHA256: 60561a5e422b3cfd55370076afb4be31a0e8a532af5e65cfad06cbf599481d5b
+SHA512: f26fc8e9c8da43489feb8db35b2bc1183b9a703a6cec6253ceab3a73bf1bd42a9a7a45a9729b8d7d5880ba83f50f3d65f84cbc0673b3f5d75b60a4513e41913d
+Homepage: https://nokaangel.github.io/rk3588-guide/
+Description: APT source and signing key for RK3588 board updates
+ Configures APT to use the signed RK3588 Board repository on GitHub Pages
+ and installs the public key used to verify its metadata.

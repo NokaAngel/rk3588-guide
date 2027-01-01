@@ -1,0 +1,38 @@
+Package: rk3588-apt-source
+Architecture: all
+Version: 1.0.0
+Priority: optional
+Section: misc
+Maintainer: NokaAngel <20268209+NokaAngel@users.noreply.github.com>
+Installed-Size: 5
+Filename: pool/main/r/rk3588-apt-source/rk3588-apt-source_1.0.0_all.deb
+Size: 2640
+MD5sum: 0a84eb8f9e4d60898fdc489b749e00c1
+SHA1: e25910af82e0175aa3099cbcb54743756e21991e
+SHA256: 60561a5e422b3cfd55370076afb4be31a0e8a532af5e65cfad06cbf599481d5b
+SHA512: f26fc8e9c8da43489feb8db35b2bc1183b9a703a6cec6253ceab3a73bf1bd42a9a7a45a9729b8d7d5880ba83f50f3d65f84cbc0673b3f5d75b60a4513e41913d
+Homepage: https://nokaangel.github.io/rk3588-guide/
+Description: APT source and signing key for RK3588 board updates
+ Configures APT to use the signed RK3588 Board repository on GitHub Pages
+ and installs the public key used to verify its metadata.
+
+Package: rk3588-board-support
+Architecture: arm64
+Version: 1.0.0
+Priority: optional
+Section: misc
+Maintainer: NokaAngel <20268209+NokaAngel@users.noreply.github.com>
+Installed-Size: 194
+Depends: rk3588-apt-source, mesa-opencl-icd, ocl-icd-libopencl1, clinfo, libclc-22, diffutils, libc6 (>= 2.34), init-system-helpers (>= 1.54~)
+Recommends: opencl-headers, glslang-tools, libvulkan-dev, alsa-utils
+Filename: pool/main/r/rk3588-board-support/rk3588-board-support_1.0.0_arm64.deb
+Size: 24860
+MD5sum: 7ab8539f2b67ca637755c1ed4b0f915a
+SHA1: 68192ed6246cfaeed8b968e6907623a60c573874
+SHA256: 33e186aaf3cd38256d338ad8a1d3192a3a82d278417693f0dabf5d50dddef65f
+SHA512: 0c32c6774b66dc6c8f1caceaaaedc8d71e5630427b36fad9cf3373aa9065e26a480dfb11f808dbc86da4974ac8eace2d35dcdb3e8082465403a8ce456575a7bf
+Homepage: https://nokaangel.github.io/rk3588-guide/
+Description: Device tree and hardware configuration for BCM AR3588RK
+ Provides the BCM AR3588RK device tree, USB power rules, driver
+ blacklists, audio defaults, eDP display watcher and OpenCL userspace
+ New device trees are added as separate extlinux boot entries.

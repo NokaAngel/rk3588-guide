@@ -11,7 +11,7 @@ If you just want a working board, start with the [Quick start](#quick-start) and
 
 Example configuration files are in the [`configs/`](configs/) folder and listed under [Example files](#example-files).
 
-*Last updated Jan 1, 2027.*
+*Last updated Jan 2, 2027.*
 
 ## Contents
 
@@ -21,6 +21,7 @@ Example configuration files are in the [`configs/`](configs/) folder and listed 
 - [Prerequisites and tools](#prerequisites-and-tools)
 - [Quick start](#quick-start)
 - [Ubuntu 26.04 LTS on the mainline 7.0 kernel](#ubuntu-2604-lts-on-the-mainline-70-kernel)
+- [AI / LLM benchmarks](#ai-llm-benchmarks)
 - [Hardware reference and troubleshooting](#hardware-reference-and-troubleshooting)
 - [How the board boots](#how-the-board-boots)
 - [Serial console](#serial-console)
@@ -184,7 +185,7 @@ The shortest path to a working Ubuntu 26.04 board. Each step links to the detail
 
    Keep the kernel packages held. They protect the custom initrd (see [fix 2](#2-custom-initrd) and [Safe updates](#safe-updates)).
 
-6. **Check the result** against the [Status](#status) table, and run the tests in [Reproducing the benchmarks](#reproducing-the-benchmarks).
+6. **Check the result** against the [Status](#status) table, and run the tests in [Reproducing the benchmarks](#reproducing-the-benchmarks). For language-model speeds, see [AI / LLM benchmarks](#ai-llm-benchmarks).
 
 **Tip:** the Rockchip tools worked better on Ubuntu than on Windows. For flashing, plug into a USB port on the rear of the PC, the ones directly on the motherboard, and use a short cable.
 
@@ -369,6 +370,67 @@ Mainline 7.0 has no hardware VP9 decoder, so VP9 falls back to software. For a 1
 | JPEG (hardware, Hantro) | 69 FPS | 17 FPS | 4.4 FPS |
 
 Mainline 7.0 only exposes the Hantro JPEG encoder. It has no hardware H.264 or HEVC encoding, which requires the Rockchip vendor kernel and MPP. The kernel also ignores 3 extra encoder cores, because it has no multi-core encoder support.
+
+### AI / LLM benchmarks {#ai-llm-benchmarks}
+
+These are hardware speed tests from Jan 2, 2027, on Ubuntu 26.04.1 with kernel `7.0.0-56-generic`. They measure prompt processing, text generation and time to first token. They are not quality evaluations. All values are mean ± standard deviation over 5 measured runs after a warmup, with the default governors: CPU `ondemand`, NPU `rknpu_ondemand`, GPU `simple_ondemand`. The board was cooled below 50 C between runs.
+
+pp512 is prompt processing of 512 tokens, in tokens per second. tg128 is generation of 128 tokens, in tokens per second. TTFT is time to first token for a 128-token input, in milliseconds. TTFT does not include model loading.
+
+| Backend | Model | pp512 t/s | tg128 t/s | TTFT, 128 tokens (ms) |
+| --- | --- | ---: | ---: | ---: |
+| CPU, 8 threads | Llama-3.2-1B-Instruct Q4_K_M | 69.46 ± 2.93 | 19.29 ± 0.12 | 1889 ± 57 |
+| CPU, 8 threads | Llama-3.2-1B-Instruct Q4_0 | 110.52 ± 1.95 | 22.00 ± 0.27 | 963 ± 14 |
+| CPU, 8 threads | Qwen2.5-1.5B-Instruct Q4_K_M | 52.91 ± 0.34 | 15.41 ± 0.17 | 2593 ± 10 |
+| CPU, 8 threads | Qwen2.5-3B-Instruct Q4_K_M | 26.11 ± 0.11 | 7.89 ± 0.14 | 5526 ± 25 |
+| CPU, 4 A76 threads | Llama-3.2-1B-Instruct Q4_K_M | 76.48 ± 0.04 | 20.00 ± 0.23 | 1641 ± 5 |
+| CPU, 4 A76 threads | Llama-3.2-1B-Instruct Q4_0 | 127.23 ± 0.21 | 21.49 ± 0.31 | 962 ± 3 |
+| CPU, 4 A76 threads | Qwen2.5-1.5B-Instruct Q4_K_M | 55.83 ± 0.43 | 16.34 ± 0.28 | 2243 ± 2 |
+| CPU, 4 A76 threads | Qwen2.5-3B-Instruct Q4_K_M | 26.62 ± 0.02 | 8.53 ± 0.29 | 4755 ± 4 |
+| Vulkan GPU, `-ngl 99`, FA off, ub 32 | Llama-3.2-1B-Instruct Q4_0 | 38.62 ± 0.11 | 5.75 ± 0.00 | n/a |
+| NPU RKLLM 1.2.3 | Qwen2.5-1.5B-Instruct RKLLM W8A8 | 106.94 ± 0.30 | 4.67 ± 0.02 | 1152 ± 5 |
+| NPU RKLLM 1.3.0 | Llama-3.2-1B-Instruct RKLLM W8A8 | 147.69 ± 0.36 | 6.10 ± 0.01 | 816 ± 6 |
+
+The raw aggregates are in [`data/llm-benchmarks.csv`](data/llm-benchmarks.csv).
+
+CPU cores 0-3 are Cortex-A55. Cores 4-7 are Cortex-A76. The 4-thread runs used `taskset -c 4-7` with `-t 4`. For llama.cpp, TTFT is the time from sending a streaming request to a local `llama-server` until the first token arrived. For RKLLM, TTFT is the time from `rkllm_run` to the first output callback.
+
+#### Method
+
+- llama.cpp v1.3.0, commit `f1abd29`, built natively for this board.
+- RKLLM 1.2.3 for the Qwen2.5-1.5B NPU run, and RKLLM 1.3.0 for the Llama-3.2-1B NPU run. The NPU driver is `rknpu` 0.9.8 in non-IOMMU mode.
+- The board was cooled below 50 C between runs.
+- Model files and Hugging Face sources:
+
+| File | Hugging Face source |
+| --- | --- |
+| `Llama-3.2-1B-Instruct-Q4_K_M.gguf` | [unsloth/Llama-3.2-1B-Instruct-GGUF](https://huggingface.co/unsloth/Llama-3.2-1B-Instruct-GGUF) |
+| `Llama-3.2-1B-Instruct-Q4_0.gguf` | [unsloth/Llama-3.2-1B-Instruct-GGUF](https://huggingface.co/unsloth/Llama-3.2-1B-Instruct-GGUF) |
+| `qwen2.5-1.5b-instruct-q4_k_m.gguf` | [Qwen/Qwen2.5-1.5B-Instruct-GGUF](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF) |
+| `qwen2.5-3b-instruct-q4_k_m.gguf` | [Qwen/Qwen2.5-3B-Instruct-GGUF](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF) |
+| `Qwen2.5-1.5B-Instruct-rk3588-v123-w8a8.rkllm` | [GatekeeperZA/Qwen2.5-1.5B-Instruct-RKLLM-v1.2.3](https://huggingface.co/GatekeeperZA/Qwen2.5-1.5B-Instruct-RKLLM-v1.2.3) |
+| `RK3588/Llama-3.2-1B-Instruct_RK3588_w8a8.rkllm` | [HanzoHuang/Llama-3.2-1B-Instruct-RKLLM](https://huggingface.co/HanzoHuang/Llama-3.2-1B-Instruct-RKLLM) |
+
+#### Notes
+
+- **NPU numbers are at reduced clocks.** The NPU stayed at 200 MHz for the whole run, even though it lists 300 to 1000 MHz. The `rknpu` driver's automatic mode starts at 200 MHz and never scales up under load, so these are not the chip's maximum. Rockchip's own figure for Qwen2.5 1.5B W8A8 is about 16.3 tokens/s. We got 4.67.
+- **Do not force maximum clocks for now.** Forcing maximum clocks manually with the userspace governor made the board reboot twice. The upstream driver port's notes report freezes from the same method. Voltage at 1 GHz matches the vendor's 850 mV, so the driver is the suspected cause. The fix is still under investigation.
+- **The NPU needs a larger CMA reservation for LLMs in non-IOMMU mode.** Add `cma=2048M` as a new `extlinux.conf` entry, and keep the previous entry as a fallback. Without it, model loads fail with `failed to allocate handle ... errno 22`. Example of the new entry, placed above the previous default:
+
+```text
+label fullv2cma
+  menu label Ubuntu 26.04 kernel 7.0 (full-v2 device tree, CMA 2048M)
+  linux /boot/Image-7.0.0-56-generic
+  initrd /boot/initrd.img-7.0.0-56-generic
+  fdt /boot/dtb/rk3588-bcm-ar3588rk-rknpu-full-v2.dtb
+  append root=LABEL=rk2604root rootwait rw panic=10 cma=2048M usbcore.quirks=05e3:0620:k console=tty1
+```
+
+  Leave the previous entry, for example `fullv2` with `cma=512M`, directly below it. This board's U-Boot has no automatic fallback, so keep that older entry available. See [`configs/extlinux-26.04.conf`](configs/extlinux-26.04.conf) for the earlier 512 MiB example.
+
+- **Vulkan (`panvk`) is slower than the CPU and unstable for llama.cpp.** Runs lost the device or ran out of device memory, so Vulkan has no TTFT result. llama.cpp's OpenCL backend rejects Mali. That backend accepts Adreno and Intel GPUs only.
+- **NPU models are W8A8, while llama.cpp models are 4-bit GGUF.** This compares the same base models, not identical quantization.
+- **Takeaway:** for now, the CPU pinned to the 4 A76 cores is the best choice for text generation. The NPU is fastest to first token.
 
 ### Reproducing the benchmarks
 
@@ -1199,6 +1261,7 @@ The initramfs must include and load them, or the kernel can't power the storage 
 
 | File | What it is |
 | --- | --- |
+| [`data/llm-benchmarks.csv`](data/llm-benchmarks.csv) | AI / LLM benchmark aggregates from Jan 2, 2027 |
 | [`configs/rk3588-bcm-ar3588rk-full-v2.dts`](configs/rk3588-bcm-ar3588rk-full-v2.dts) | Final device tree source for Ubuntu 26.04 on kernel 7.0 (`full-v2`) |
 | [`configs/99-usb-hub-power.rules`](configs/99-usb-hub-power.rules) | udev rule keeping the USB 3 hub and the xHCI root hubs out of runtime power saving (26.04) |
 | [`configs/extlinux-26.04.conf`](configs/extlinux-26.04.conf) | Example `extlinux.conf` entry for Ubuntu 26.04 on kernel 7.0 |

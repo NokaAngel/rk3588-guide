@@ -1,0 +1,600 @@
+--- a/src/include/rknpu_devfreq.h
++++ b/src/include/rknpu_devfreq.h
+@@ -8,6 +8,8 @@
+ #define __LINUX_RKNPU_DEVFREQ_H
+ 
+ #if defined(CONFIG_PM_DEVFREQ) && !defined(RKNPU_NO_DEVFREQ)
++void rknpu_devfreq_park_rate_locked(struct rknpu_device *rknpu_dev);
++void rknpu_devfreq_restore_rate_locked(struct rknpu_device *rknpu_dev);
+ void rknpu_devfreq_lock(struct rknpu_device *rknpu_dev);
+ void rknpu_devfreq_unlock(struct rknpu_device *rknpu_dev);
+ int rknpu_devfreq_init(struct rknpu_device *rknpu_dev);
+--- a/src/rknpu_drv.c
++++ b/src/rknpu_drv.c
+@@ -1080,6 +1080,7 @@
+ 		rknpu_dev->config->state_init(rknpu_dev);
+ 
+ #ifndef FPGA_PLATFORM
++	rknpu_devfreq_restore_rate_locked(rknpu_dev);
+ 	rknpu_devfreq_unlock(rknpu_dev);
+ #endif
+ 
+@@ -1117,6 +1118,7 @@
+ 	bool val;
+ 
+ 	rknpu_devfreq_lock(rknpu_dev);
++	rknpu_devfreq_park_rate_locked(rknpu_dev);
+ #endif
+ 
+ 	pm_runtime_put_sync(dev);
+--- a/src/rknpu_devfreq.c
++++ b/src/rknpu_devfreq.c
+@@ -3,64 +3,268 @@
+  * Copyright (C) Rockchip Electronics Co., Ltd.
+  * Author: Finley Xiao <finley.xiao@rock-chips.com>
+  *
+- * Rewritten for mainline kernel (out-of-tree module) using standard
+- * Linux devfreq / OPP APIs.  All Rockchip-private helpers
+- * (rockchip_opp_select, rockchip_system_monitor, rockchip_ipa, etc.)
+- * have been removed.
++ * Mainline out-of-tree devfreq/DVFS implementation for RK3588:
++ *  - Parks SCMI_CLK_NPU at 200 MHz (GPLL) before powering off PD_NPUTOP, and
++ *    restores the target PVTPLL rate (300-1000 MHz) after PD_NPUTOP/1/2 are on.
++ *    (On RK3588, the NPU PVTPLL lives inside PD_NPUTOP; powering off the island
++ *    while muxed to PVTPLL breaks the next power-on handshake.)
++ *  - Never touches PVTPLL/SCMI clocks while the NPU power islands are off.
++ *  - Waits for NPU subcores to be idle so clocks/voltages do not change mid-job.
++ *  - Enforces voltage-up-before-clock-up and clock-down-before-voltage-down.
++ *  - Uses simple_ondemand with fixed subcore busy-time reporting.
++ *  - Cleanly removes the devfreq device on module unload.
++ *  - Supports init_freq module parameter for stepped frequency testing.
+  */
+ 
+ #include <linux/version.h>
+ #include <linux/clk.h>
++#include <linux/delay.h>
+ #include <linux/devfreq.h>
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+-#include <linux/devfreq-governor.h>
+-#endif
++#include <linux/limits.h>
++#include <linux/moduleparam.h>
+ #include <linux/pm_opp.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+-#include <linux/limits.h>
+ 
+ #include "rknpu_drv.h"
+ #include "rknpu_devfreq.h"
+ 
+-/* ------------------------------------------------------------------ */
+-/*  Custom "rknpu_ondemand" governor                                  */
+-/*                                                                    */
+-/*  The driver sets rknpu_dev->ondemand_freq whenever a job is        */
+-/*  submitted (ramp up) or the idle timer fires (ramp down).          */
+-/*  The governor simply forwards that frequency to the devfreq core.  */
+-/* ------------------------------------------------------------------ */
+-
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+-static int devfreq_rknpu_ondemand_func(struct devfreq *df,
+-				       unsigned long *freq)
+-{
+-	struct rknpu_device *rknpu_dev = df->data;
+-
+-	if (rknpu_dev && rknpu_dev->ondemand_freq)
+-		*freq = rknpu_dev->ondemand_freq;
+-	else
+-		*freq = df->previous_freq;
++#define RKNPU_PARK_FREQ_HZ     200000000UL
++#define RKNPU_MAX_SAFE_VOLT_UV 950000UL
++
++static unsigned long init_freq;
++module_param(init_freq, ulong, 0444);
++MODULE_PARM_DESC(init_freq,
++		 "Initial fixed NPU frequency in Hz (0 = use governor scaling)");
++
++static char *default_governor = "simple_ondemand";
++module_param(default_governor, charp, 0444);
++MODULE_PARM_DESC(default_governor,
++		 "Default devfreq governor when init_freq is 0 (default: simple_ondemand)");
++
++static unsigned long min_volt_uv = 675000;
++module_param(min_volt_uv, ulong, 0644);
++MODULE_PARM_DESC(min_volt_uv,
++		 "Minimum NPU supply voltage floor in uV (default: 675000)");
++
++static unsigned long volt_offset_uv;
++module_param(volt_offset_uv, ulong, 0644);
++MODULE_PARM_DESC(volt_offset_uv,
++		 "Additional voltage margin in uV added to OPP voltage (default: 0)");
++
++static struct devfreq_simple_ondemand_data npu_ondemand_data = {
++	.upthreshold = 40,
++	.downdifferential = 10,
++};
++
++static unsigned long rknpu_clamp_volt(unsigned long opp_volt)
++{
++	unsigned long v = opp_volt + volt_offset_uv;
++
++	if (v < min_volt_uv)
++		v = min_volt_uv;
++	if (v > RKNPU_MAX_SAFE_VOLT_UV)
++		v = RKNPU_MAX_SAFE_VOLT_UV;
++	return v;
++}
++
++static bool rknpu_cores_idle(struct rknpu_device *rknpu_dev)
++{
++	unsigned long flags;
++	bool idle = true;
++	int i;
++
++	spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
++	for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
++		if (rknpu_dev->subcore_datas[i].job != NULL) {
++			idle = false;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
++
++	return idle;
++}
++
++static int rknpu_wait_cores_idle(struct rknpu_device *rknpu_dev,
++				 unsigned int timeout_ms)
++{
++	unsigned int waited_us = 0;
++	const unsigned int timeout_us = timeout_ms * 1000;
++
++	while (!rknpu_cores_idle(rknpu_dev)) {
++		if (waited_us >= timeout_us)
++			return -EBUSY;
++		usleep_range(200, 500);
++		waited_us += 350;
++	}
+ 
+ 	return 0;
+ }
+ 
+-static int devfreq_rknpu_ondemand_handler(struct devfreq *devfreq,
+-					  unsigned int event, void *data)
++/*
++ * Caller must hold rknpu_dev->devfreq_lock and ensure the NPU power domains
++ * (PD_NPUTOP/1/2), clocks, and regulator are ON.
++ */
++static int rknpu_set_rate_locked(struct rknpu_device *rknpu_dev,
++				 unsigned long target_freq,
++				 unsigned long opp_volt)
+ {
++	struct device *dev = rknpu_dev->dev;
++	struct clk *clk = rknpu_dev->clks[0].clk;
++	unsigned long target_volt = rknpu_clamp_volt(opp_volt);
++	unsigned long old_freq, actual_freq;
++	int old_volt = 0, actual_volt = 0;
++	int ret;
++
++	old_freq = clk_get_rate(clk);
++	if (rknpu_dev->vdd)
++		old_volt = regulator_get_voltage(rknpu_dev->vdd);
++
++	if (target_freq == old_freq &&
++	    (!rknpu_dev->vdd || old_volt == (int)target_volt)) {
++		rknpu_dev->current_freq = old_freq;
++		if (old_volt > 0)
++			rknpu_dev->current_volt = old_volt;
++		return 0;
++	}
++
++	/* Wait briefly so we never switch clocks/voltage mid-job. */
++	ret = rknpu_wait_cores_idle(rknpu_dev, 50);
++	if (ret) {
++		LOG_DEV_DEBUG(dev,
++			      "deferring dvfs %lu -> %lu Hz: NPU busy\n",
++			      old_freq, target_freq);
++		return ret;
++	}
++
++	if (target_freq > old_freq) {
++		/* Scaling UP: raise voltage first, then raise clock. */
++		if (rknpu_dev->vdd && target_volt > 0 &&
++		    (old_volt < 0 || (unsigned long)old_volt < target_volt)) {
++			ret = regulator_set_voltage(rknpu_dev->vdd,
++						    target_volt, INT_MAX);
++			if (ret) {
++				LOG_DEV_ERROR(dev,
++					      "failed to raise vdd to %lu uV: %d\n",
++					      target_volt, ret);
++				return ret;
++			}
++			usleep_range(500, 1000);
++		}
++
++		ret = clk_set_rate(clk, target_freq);
++		if (ret) {
++			LOG_DEV_ERROR(dev,
++				      "failed to set scmi_clk to %lu Hz: %d\n",
++				      target_freq, ret);
++			if (rknpu_dev->vdd && old_volt > 0)
++				regulator_set_voltage(rknpu_dev->vdd,
++						      old_volt, INT_MAX);
++			return ret;
++		}
++
++		if (rknpu_dev->vdd && target_volt > 0 &&
++		    old_volt > (int)target_volt) {
++			ret = regulator_set_voltage(rknpu_dev->vdd,
++						    target_volt, INT_MAX);
++			if (ret)
++				LOG_DEV_WARN(dev,
++					     "failed to trim vdd to %lu uV: %d\n",
++					     target_volt, ret);
++		}
++	} else {
++		/* Scaling DOWN (or same freq): lower clock first, then voltage. */
++		if (target_freq != old_freq) {
++			ret = clk_set_rate(clk, target_freq);
++			if (ret) {
++				LOG_DEV_ERROR(dev,
++					      "failed to lower scmi_clk to %lu Hz: %d\n",
++					      target_freq, ret);
++				return ret;
++			}
++		}
++
++		if (rknpu_dev->vdd && target_volt > 0 &&
++		    old_volt != (int)target_volt) {
++			ret = regulator_set_voltage(rknpu_dev->vdd,
++						    target_volt, INT_MAX);
++			if (ret)
++				LOG_DEV_WARN(dev,
++					     "failed to set vdd to %lu uV: %d\n",
++					     target_volt, ret);
++		}
++	}
++
++	actual_freq = clk_get_rate(clk);
++	if (rknpu_dev->vdd)
++		actual_volt = regulator_get_voltage(rknpu_dev->vdd);
++
++	rknpu_dev->current_freq = actual_freq;
++	if (actual_volt > 0)
++		rknpu_dev->current_volt = actual_volt;
++	if (rknpu_dev->devfreq)
++		rknpu_dev->devfreq->last_status.current_frequency = actual_freq;
++
++	LOG_DEV_INFO(dev,
++		     "dvfs: %lu -> %lu Hz (actual %lu Hz), volt: %d -> %d uV\n",
++		     old_freq, target_freq, actual_freq, old_volt, actual_volt);
++
+ 	return 0;
+ }
+ 
+-static struct devfreq_governor devfreq_rknpu_ondemand = {
+-	.name = "rknpu_ondemand",
+-	.get_target_freq = devfreq_rknpu_ondemand_func,
+-	.event_handler = devfreq_rknpu_ondemand_handler,
+-};
+-#endif
++/*
++ * Called from rknpu_power_off() while devfreq_lock is held and PD_NPUTOP is
++ * still powered ON. Parks SCMI_CLK_NPU on 200 MHz (GPLL) so PD_NPUTOP can be
++ * safely powered off and back on later.
++ */
++void rknpu_devfreq_park_rate_locked(struct rknpu_device *rknpu_dev)
++{
++	struct clk *clk;
++	unsigned long cur;
++	int ret;
++
++	if (!rknpu_dev->devfreq || rknpu_dev->num_clks < 1)
++		return;
+ 
+-/* ------------------------------------------------------------------ */
+-/*  devfreq profile callbacks                                         */
+-/* ------------------------------------------------------------------ */
++	clk = rknpu_dev->clks[0].clk;
++	cur = clk_get_rate(clk);
++	if (cur != RKNPU_PARK_FREQ_HZ) {
++		ret = clk_set_rate(clk, RKNPU_PARK_FREQ_HZ);
++		if (ret)
++			LOG_DEV_ERROR(rknpu_dev->dev,
++				      "failed to park scmi_clk at %lu Hz: %d\n",
++				      RKNPU_PARK_FREQ_HZ, ret);
++	}
++}
++EXPORT_SYMBOL(rknpu_devfreq_park_rate_locked);
++
++/*
++ * Called from rknpu_power_on() while devfreq_lock is held and PD_NPUTOP/1/2
++ * are all powered ON. Restores the target PVTPLL rate and voltage.
++ */
++void rknpu_devfreq_restore_rate_locked(struct rknpu_device *rknpu_dev)
++{
++	struct device *dev = rknpu_dev->dev;
++	struct dev_pm_opp *opp;
++	unsigned long target = rknpu_dev->ondemand_freq;
++	unsigned long opp_volt;
++
++	if (!rknpu_dev->devfreq || target <= RKNPU_PARK_FREQ_HZ)
++		return;
++
++	opp = devfreq_recommended_opp(dev, &target, 0);
++	if (IS_ERR(opp)) {
++		LOG_DEV_WARN(dev, "restore_rate: no OPP for %lu Hz: %ld\n",
++			     target, PTR_ERR(opp));
++		return;
++	}
++	opp_volt = dev_pm_opp_get_voltage(opp);
++	dev_pm_opp_put(opp);
++
++	rknpu_set_rate_locked(rknpu_dev, target, opp_volt);
++}
++EXPORT_SYMBOL(rknpu_devfreq_restore_rate_locked);
+ 
+ static int npu_devfreq_target(struct device *dev, unsigned long *freq,
+ 			      u32 flags)
+@@ -68,7 +272,7 @@
+ 	struct rknpu_device *rknpu_dev = dev_get_drvdata(dev);
+ 	struct dev_pm_opp *opp;
+ 	unsigned long opp_volt;
+-	int ret;
++	int ret = 0;
+ 
+ 	opp = devfreq_recommended_opp(dev, freq, flags);
+ 	if (IS_ERR(opp))
+@@ -76,20 +280,24 @@
+ 	opp_volt = dev_pm_opp_get_voltage(opp);
+ 	dev_pm_opp_put(opp);
+ 
+-	if (*freq == rknpu_dev->current_freq)
+-		return 0;
+-
+ 	mutex_lock(&rknpu_dev->devfreq_lock);
+-	ret = dev_pm_opp_set_rate(dev, *freq);
+-	if (!ret) {
++	rknpu_dev->ondemand_freq = *freq;
++
++	if (atomic_read(&rknpu_dev->power_refcount) > 0) {
++		ret = rknpu_set_rate_locked(rknpu_dev, *freq, opp_volt);
++		if (!ret)
++			*freq = rknpu_dev->current_freq;
++	} else {
++		/*
++		 * NPU power islands are off; do not touch PVTPLL/SCMI clocks
++		 * while powered down. The new target will be applied on the
++		 * next rknpu_power_on().
++		 */
+ 		rknpu_dev->current_freq = *freq;
++		rknpu_dev->current_volt = rknpu_clamp_volt(opp_volt);
+ 		if (rknpu_dev->devfreq)
+ 			rknpu_dev->devfreq->last_status.current_frequency =
+ 				*freq;
+-		rknpu_dev->current_volt = opp_volt;
+-		LOG_DEV_DEBUG(dev, "set rknpu freq: %lu, volt: %lu\n",
+-			      rknpu_dev->current_freq,
+-			      rknpu_dev->current_volt);
+ 	}
+ 	mutex_unlock(&rknpu_dev->devfreq_lock);
+ 
+@@ -102,24 +310,45 @@
+ 	struct rknpu_device *rknpu_dev = dev_get_drvdata(dev);
+ 	struct rknpu_subcore_data *subcore_data;
+ 	unsigned long flags;
+-	ktime_t busy = 0;
++	ktime_t now = ktime_get();
++	ktime_t max_last = 0, max_cur = 0;
++	bool any_active = false;
++	unsigned long total_us = RKNPU_LOAD_INTERVAL / 1000;
++	unsigned long busy_us;
+ 
+ 	stat->current_frequency = rknpu_dev->current_freq;
+ 
+-	/*
+-	 * Aggregate busy_time across all subcores.  The hrtimer handler
+-	 * snapshots total_busy_time every RKNPU_LOAD_INTERVAL (1 s).
+-	 */
+ 	for (int i = 0; i < rknpu_dev->config->num_irqs; i++) {
++		ktime_t last_b, cur_b;
++
+ 		subcore_data = &rknpu_dev->subcore_datas[i];
+ 		spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+-		busy += subcore_data->timer.total_busy_time;
++		last_b = subcore_data->timer.total_busy_time;
++		cur_b = subcore_data->timer.busy_time;
++		if (subcore_data->job) {
++			any_active = true;
++			cur_b += ktime_sub(now,
++					   subcore_data->job->hw_recoder_time);
++		}
+ 		spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
++
++		if (last_b > max_last)
++			max_last = last_b;
++		if (cur_b > max_cur)
++			max_cur = cur_b;
++	}
++
++	if (any_active) {
++		busy_us = total_us;
++	} else {
++		ktime_t best = max_last > max_cur ? max_last : max_cur;
++		busy_us = ktime_to_us(best);
++		if (busy_us > total_us)
++			busy_us = total_us;
+ 	}
+ 
+-	/* Express times in microseconds for the devfreq governor. */
+-	stat->busy_time = ktime_to_us(busy);
+-	stat->total_time = RKNPU_LOAD_INTERVAL / 1000; /* ns -> us */
++	stat->busy_time = busy_us;
++	stat->total_time = total_us;
+ 
+ 	return 0;
+ }
+@@ -139,10 +368,6 @@
+ 	.get_cur_freq = npu_devfreq_get_cur_freq,
+ };
+ 
+-/* ------------------------------------------------------------------ */
+-/*  Public API consumed by rknpu_drv.c                                */
+-/* ------------------------------------------------------------------ */
+-
+ void rknpu_devfreq_lock(struct rknpu_device *rknpu_dev)
+ {
+ 	if (rknpu_dev->devfreq)
+@@ -162,27 +387,9 @@
+ 	struct device *dev = rknpu_dev->dev;
+ 	struct devfreq_dev_profile *dp = &npu_devfreq_profile;
+ 	struct dev_pm_opp *opp;
++	const char *gov;
++	void *gov_data;
+ 	int ret;
+-	static const char * const reg_names[] = { "rknpu", NULL };
+-
+-	/*
+-	 * Tell the OPP framework which regulator and clock to manage.
+-	 * "rknpu" matches the DT property "rknpu-supply = <&vdd_npu>".
+-	 * "scmi_clk" is the first clock in the NPU node's clocks list
+-	 * and the one whose rate actually controls the NPU frequency
+-	 * through the SCMI firmware.
+-	 */
+-	ret = devm_pm_opp_set_regulators(dev, reg_names);
+-	if (ret) {
+-		LOG_DEV_ERROR(dev, "failed to set OPP regulators: %d\n", ret);
+-		return ret;
+-	}
+-
+-	ret = devm_pm_opp_set_clkname(dev, "scmi_clk");
+-	if (ret) {
+-		LOG_DEV_ERROR(dev, "failed to set OPP clkname: %d\n", ret);
+-		return ret;
+-	}
+ 
+ 	ret = devm_pm_opp_of_add_table(dev);
+ 	if (ret) {
+@@ -191,76 +398,77 @@
+ 	}
+ 
+ 	rknpu_dev->current_freq = clk_get_rate(rknpu_dev->clks[0].clk);
++	if (rknpu_dev->vdd)
++		rknpu_dev->current_volt = regulator_get_voltage(rknpu_dev->vdd);
+ 
+-	opp = devfreq_recommended_opp(dev, &rknpu_dev->current_freq, 0);
+-	if (IS_ERR(opp)) {
+-		ret = PTR_ERR(opp);
+-		LOG_DEV_ERROR(dev, "failed to get recommended OPP: %d\n", ret);
+-		return ret;
++	if (init_freq > 0) {
++		unsigned long target = init_freq;
++		unsigned long opp_volt;
++
++		opp = devfreq_recommended_opp(dev, &target, 0);
++		if (IS_ERR(opp)) {
++			ret = PTR_ERR(opp);
++			LOG_DEV_ERROR(dev,
++				      "failed to get OPP for init_freq %lu: %d\n",
++				      init_freq, ret);
++			return ret;
++		}
++		opp_volt = dev_pm_opp_get_voltage(opp);
++		dev_pm_opp_put(opp);
++
++		mutex_lock(&rknpu_dev->devfreq_lock);
++		ret = rknpu_set_rate_locked(rknpu_dev, target, opp_volt);
++		mutex_unlock(&rknpu_dev->devfreq_lock);
++		if (ret) {
++			LOG_DEV_ERROR(dev,
++				      "failed to apply init_freq %lu Hz: %d\n",
++				      target, ret);
++			return ret;
++		}
++
++		gov = "userspace";
++		gov_data = NULL;
++	} else {
++		gov = default_governor;
++		gov_data = (strcmp(gov, "simple_ondemand") == 0) ?
++				   &npu_ondemand_data :
++				   NULL;
+ 	}
+-	dev_pm_opp_put(opp);
+ 
+ 	dp->initial_freq = rknpu_dev->current_freq;
++	rknpu_dev->ondemand_freq = rknpu_dev->current_freq;
+ 
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+-	ret = devfreq_add_governor(&devfreq_rknpu_ondemand);
+-	if (ret) {
+-		LOG_DEV_ERROR(dev, "failed to add rknpu_ondemand governor: %d\n",
+-			      ret);
+-		return ret;
+-	}
+-
+-	rknpu_dev->devfreq = devm_devfreq_add_device(dev, dp,
+-						      "rknpu_ondemand",
+-						      rknpu_dev);
+-#else
+-	/*
+-	 * governor.h is not installed with the kernel headers, so older kernels
+-	 * cannot register a custom governor from a module.  Use simple_ondemand
+-	 * with its default tunables (NULL data).
+-	 */
+-	rknpu_dev->devfreq = devm_devfreq_add_device(dev, dp, "simple_ondemand",
+-						     NULL);
+-#endif
++	rknpu_dev->devfreq = devm_devfreq_add_device(dev, dp, gov, gov_data);
+ 	if (IS_ERR(rknpu_dev->devfreq)) {
+-		LOG_DEV_ERROR(dev, "failed to add devfreq device\n");
++		LOG_DEV_ERROR(dev, "failed to add devfreq device: %ld\n",
++			      PTR_ERR(rknpu_dev->devfreq));
+ 		ret = PTR_ERR(rknpu_dev->devfreq);
+ 		rknpu_dev->devfreq = NULL;
+-		goto err_remove_governor;
++		return ret;
+ 	}
+ 
+-	rknpu_dev->current_freq = clk_get_rate(rknpu_dev->clks[0].clk);
+-	rknpu_dev->ondemand_freq = rknpu_dev->current_freq;
+-	if (rknpu_dev->vdd)
+-		rknpu_dev->current_volt = regulator_get_voltage(rknpu_dev->vdd);
+-
+ 	rknpu_dev->devfreq->previous_freq = rknpu_dev->current_freq;
+ 	if (rknpu_dev->devfreq->suspend_freq)
+ 		rknpu_dev->devfreq->resume_freq = rknpu_dev->current_freq;
+ 	rknpu_dev->devfreq->last_status.current_frequency =
+ 		rknpu_dev->current_freq;
+ 	rknpu_dev->devfreq->last_status.total_time = 1;
+-	rknpu_dev->devfreq->last_status.busy_time = 1;
++	rknpu_dev->devfreq->last_status.busy_time = 0;
+ 
+-	LOG_DEV_INFO(dev, "devfreq enabled, initial freq: %lu Hz, volt: %lu uV\n",
+-		     rknpu_dev->current_freq, rknpu_dev->current_volt);
++	LOG_DEV_INFO(dev,
++		     "devfreq enabled (gov=%s), initial freq: %lu Hz, volt: %lu uV\n",
++		     gov, rknpu_dev->current_freq, rknpu_dev->current_volt);
+ 
+ 	return 0;
+-
+-err_remove_governor:
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+-	devfreq_remove_governor(&devfreq_rknpu_ondemand);
+-#endif
+-	return ret;
+ }
+ EXPORT_SYMBOL(rknpu_devfreq_init);
+ 
+ void rknpu_devfreq_remove(struct rknpu_device *rknpu_dev)
+ {
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+-	if (rknpu_dev->devfreq)
+-		devfreq_remove_governor(&devfreq_rknpu_ondemand);
+-#endif
++	if (rknpu_dev->devfreq) {
++		devm_devfreq_remove_device(rknpu_dev->dev, rknpu_dev->devfreq);
++		rknpu_dev->devfreq = NULL;
++	}
+ }
+ EXPORT_SYMBOL(rknpu_devfreq_remove);
+ 

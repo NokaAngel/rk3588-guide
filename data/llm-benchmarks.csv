@@ -1,12 +1,19 @@
-condition,backend,model,measured_repetitions,pp512_mean_tps,pp512_sd_tps,tg128_mean_tps,tg128_sd_tps,ttft128_mean_ms,ttft128_sd_ms,peak_temp_c,notes
-default governors,"CPU, 8 threads",Llama-3.2-1B-Instruct Q4_K_M,5,69.461943,2.933128,19.290295,0.124669,1888.6632422000048,56.56921241777506,61.0,
-default governors,"CPU, 8 threads",Llama-3.2-1B-Instruct Q4_0,5,110.516357,1.949652,21.997122,0.266957,963.2855879999397,13.643056540576364,62.846,
-default governors,"CPU, 8 threads",Qwen2.5-1.5B-Instruct Q4_K_M,5,52.9071,0.340629,15.413437,0.169986,2592.5862159999724,10.392659758429017,64.692,
-default governors,"CPU, 8 threads",Qwen2.5-3B-Instruct Q4_K_M,5,26.112674,0.110611,7.890339,0.144574,5526.0257439999805,24.948599908313604,67.461,
-default governors,"CPU, 4 threads on A76 cores 4-7",Llama-3.2-1B-Instruct Q4_K_M,5,76.477847,0.037893,20.002796,0.232723,1640.662601799977,4.851086560631638,63.769,
-default governors,"CPU, 4 threads on A76 cores 4-7",Llama-3.2-1B-Instruct Q4_0,5,127.226528,0.212038,21.489365,0.312395,961.8668508001065,3.1162957865402343,62.846,
-default governors,"CPU, 4 threads on A76 cores 4-7",Qwen2.5-1.5B-Instruct Q4_K_M,5,55.828144,0.427848,16.341714,0.280921,2242.9876734000572,1.682801604984105,64.692,
-default governors,"CPU, 4 threads on A76 cores 4-7",Qwen2.5-3B-Instruct Q4_K_M,5,26.620563,0.016717,8.529614,0.289854,4755.39701280004,3.8315400314133057,68.384,
-default governors,"Vulkan GPU, -ngl 99, FA off, ub 32",Llama-3.2-1B-Instruct Q4_0,5,38.624443,0.111628,5.751637,0.000944,,,49.923,[Errno 104] Connection reset by peer
-default governors,NPU RKLLM 1.2.3,Qwen2.5-1.5B-Instruct RKLLM W8A8,5,106.9386,0.29659366142923277,4.6704,0.016071714283174807,1151.9224,5.356407359415501,48.076,W8A8; 127 generated tokens counted by RKLLM
-default governors,NPU RKLLM 1.3.0,Llama-3.2-1B-Instruct RKLLM W8A8,5,147.6922,0.35706680047295997,6.103800000000001,0.00846758525200683,816.3254,5.848348125753144,48.076,W8A8; 127 generated tokens counted by RKLLM
+condition,backend,model,measured_repetitions,pp512_mean_tps,pp512_sd_tps,tg128_mean_tps,tg128_sd_tps,ttft128_mean_ms,ttft128_sd_ms,ttft512_mean_ms,ttft512_sd_ms,peak_temp_c,notes
+default governors,"CPU, 8 threads",Llama-3.2-1B-Instruct Q4_K_M,5,69.461943,2.933128,19.290295,0.124669,1888.6632422000048,56.56921241777506,,,61.0,
+default governors,"CPU, 8 threads",Llama-3.2-1B-Instruct Q4_0,5,110.516357,1.949652,21.997122,0.266957,963.2855879999397,13.643056540576364,,,62.846,
+default governors,"CPU, 8 threads",Qwen2.5-1.5B-Instruct Q4_K_M,5,52.9071,0.340629,15.413437,0.169986,2592.5862159999724,10.392659758429017,,,64.692,
+default governors,"CPU, 8 threads",Qwen2.5-3B-Instruct Q4_K_M,5,26.112674,0.110611,7.890339,0.144574,5526.0257439999805,24.948599908313604,,,67.461,
+default governors,"CPU, 4 threads on A76 cores 4-7",Llama-3.2-1B-Instruct Q4_K_M,5,76.477847,0.037893,20.002796,0.232723,1640.662601799977,4.851086560631638,,,63.769,
+default governors,"CPU, 4 threads on A76 cores 4-7",Llama-3.2-1B-Instruct Q4_0,5,127.226528,0.212038,21.489365,0.312395,961.8668508001065,3.1162957865402343,,,62.846,
+default governors,"CPU, 4 threads on A76 cores 4-7",Qwen2.5-1.5B-Instruct Q4_K_M,5,55.828144,0.427848,16.341714,0.280921,2242.9876734000572,1.682801604984105,,,64.692,
+default governors,"CPU, 4 threads on A76 cores 4-7",Qwen2.5-3B-Instruct Q4_K_M,5,26.620563,0.016717,8.529614,0.289854,4755.39701280004,3.8315400314133057,,,68.384,
+"NPU stock driver, 200 MHz",NPU RKLLM 1.3.0,Llama-3.2-1B-Instruct RKLLM W8A8,5,147.692200,0.357067,6.103800,0.008468,816.325400,5.848348,3467.467200,8.351987,48.076,W8A8; 127 generated tokens counted by RKLLM
+"NPU stock driver, 200 MHz",NPU RKLLM 1.2.3,Qwen2.5-1.5B-Instruct RKLLM W8A8,5,106.938600,0.296594,4.670400,0.016072,1151.922400,5.356407,4788.386200,13.291564,48.076,W8A8; 127 generated tokens counted by RKLLM
+"NPU stock driver, 200 MHz",NPU RKLLM 1.2.3,Qwen2.5-3B-Instruct RKLLM W8A8,0,,,,,,,,,,Not tested on stock driver; the same 3B model failed to load with 2048 MiB CMA using the patched driver
+"NPU patched driver, automatic scaling up to 1000 MHz",NPU RKLLM 1.3.0,Llama-3.2-1B-Instruct RKLLM W8A8,5,243.981800,0.715016,14.996800,0.045400,474.573600,2.134790,2099.036800,6.155213,47.153,W8A8; 127 generated tokens counted by RKLLM; simple_ondemand; reached 1000 MHz at 850 mV
+"NPU patched driver, automatic scaling up to 1000 MHz",NPU RKLLM 1.2.3,Qwen2.5-1.5B-Instruct RKLLM W8A8,5,175.393200,0.714956,11.046600,0.013831,671.747600,28.224643,2919.772400,11.958627,46.23,W8A8; 127 generated tokens counted by RKLLM; simple_ondemand; reached 1000 MHz at 850 mV
+"NPU patched driver, automatic scaling up to 1000 MHz",NPU RKLLM 1.2.3,Qwen2.5-3B-Instruct RKLLM W8A8,0,,,,,,,,,,Did not load: requested 2942 MiB of contiguous NPU memory; CMA is 2048 MiB
+default governors,"Vulkan GPU, -ngl 99, FA off, ub 32",Llama-3.2-1B-Instruct Q4_0,5,38.624443,0.111628,5.751637,0.000944,,,,,49.923,[Errno 104] Connection reset by peer
+"NPU patched driver, fixed 1000 MHz",NPU RKLLM 1.3.0,Llama-3.2-1B-Instruct RKLLM W8A8,5,248.015800,1.321584,15.123600,0.023180,568.994400,143.663936,2064.911600,11.091230,,"W8A8; 127 generated tokens counted by RKLLM; peak across both fixed 1000 MHz models: NPU 44.4 C, package 45.3 C"
+"NPU patched driver, fixed 1000 MHz",NPU RKLLM 1.2.3,Qwen2.5-1.5B-Instruct RKLLM W8A8,5,176.001600,0.496626,11.068400,0.025948,682.318600,8.975228,2909.586600,8.216496,,"W8A8; 127 generated tokens counted by RKLLM; peak across both fixed 1000 MHz models: NPU 44.4 C, package 45.3 C"
+"NPU patched driver, fixed 1000 MHz",NPU RKLLM 1.2.3,Qwen2.5-3B-Instruct RKLLM W8A8,0,,,,,,,,,,Not tested at fixed 1000 MHz; failed to load because the 2048 MiB CMA area is too small

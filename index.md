@@ -373,7 +373,7 @@ Mainline 7.0 only exposes the Hantro JPEG encoder. It has no hardware H.264 or H
 
 ### AI / LLM benchmarks {#ai-llm-benchmarks}
 
-These are hardware speed tests from Jan 2, 2027, on Ubuntu 26.04.1 with kernel `7.0.0-56-generic`. They measure prompt processing, text generation and time to first token. They are not quality evaluations. All values are mean ± standard deviation over 5 measured runs after a warmup, with the default governors: CPU `ondemand`, NPU `rknpu_ondemand`, GPU `simple_ondemand`. The board was cooled below 50 C between runs.
+These are hardware speed tests from Jan 2, 2027, on Ubuntu 26.04.1 with kernel `7.0.0-56-generic`. They measure prompt processing, text generation and time to first token. They are not quality evaluations. All values are mean ± standard deviation over 5 measured runs after a warmup. The CPU used its default `ondemand` governor. The GPU used `simple_ondemand`. Stock NPU rows used the stock `rknpu` 0.9.8 driver, which stayed at 200 MHz. Patched NPU rows used the experimental driver described below, with automatic scaling. The board was cooled below 50 C between runs.
 
 pp512 is prompt processing of 512 tokens, in tokens per second. tg128 is generation of 128 tokens, in tokens per second. TTFT is time to first token for a 128-token input, in milliseconds. TTFT does not include model loading.
 
@@ -388,17 +388,21 @@ pp512 is prompt processing of 512 tokens, in tokens per second. tg128 is generat
 | CPU, 4 A76 threads | Qwen2.5-1.5B-Instruct Q4_K_M | 55.83 ± 0.43 | 16.34 ± 0.28 | 2243 ± 2 |
 | CPU, 4 A76 threads | Qwen2.5-3B-Instruct Q4_K_M | 26.62 ± 0.02 | 8.53 ± 0.29 | 4755 ± 4 |
 | Vulkan GPU, `-ngl 99`, FA off, ub 32 | Llama-3.2-1B-Instruct Q4_0 | 38.62 ± 0.11 | 5.75 ± 0.00 | n/a |
-| NPU RKLLM 1.2.3 | Qwen2.5-1.5B-Instruct RKLLM W8A8 | 106.94 ± 0.30 | 4.67 ± 0.02 | 1152 ± 5 |
-| NPU RKLLM 1.3.0 | Llama-3.2-1B-Instruct RKLLM W8A8 | 147.69 ± 0.36 | 6.10 ± 0.01 | 816 ± 6 |
+| NPU, stock driver, 200 MHz, RKLLM 1.3.0 | Llama-3.2-1B-Instruct RKLLM W8A8 | 147.69 ± 0.36 | 6.10 ± 0.01 | 816 ± 6 |
+| NPU, stock driver, 200 MHz, RKLLM 1.2.3 | Qwen2.5-1.5B-Instruct RKLLM W8A8 | 106.94 ± 0.30 | 4.67 ± 0.02 | 1152 ± 5 |
+| NPU, patched driver, automatic scaling, RKLLM 1.3.0 | Llama-3.2-1B-Instruct RKLLM W8A8 | 243.98 ± 0.72 | 15.00 ± 0.05 | 475 ± 2 |
+| NPU, patched driver, automatic scaling, RKLLM 1.2.3 | Qwen2.5-1.5B-Instruct RKLLM W8A8 | 175.39 ± 0.71 | 11.05 ± 0.01 | 672 ± 28 |
 
-The raw aggregates are in [`data/llm-benchmarks.csv`](data/llm-benchmarks.csv).
+The raw aggregates are in [`data/llm-benchmarks.csv`](https://nokaangel.github.io/rk3588-guide/data/llm-benchmarks.csv).
 
-CPU cores 0-3 are Cortex-A55. Cores 4-7 are Cortex-A76. The 4-thread runs used `taskset -c 4-7` with `-t 4`. For llama.cpp, TTFT is the time from sending a streaming request to a local `llama-server` until the first token arrived. For RKLLM, TTFT is the time from `rkllm_run` to the first output callback.
+CPU cores 0-3 are Cortex-A55. Cores 4-7 are Cortex-A76. The 4-thread runs used `taskset -c 4-7` with `-t 4`. For llama.cpp, TTFT is the time from sending a streaming request to a local `llama-server` until the first token arrived. For RKLLM, TTFT is the time from `rkllm_run` to the first output callback. RKLLM counted 127 generated tokens in the tg128 runs.
+
+With automatic scaling on the patched driver, Llama-3.2-1B writes about 2.46 times as fast as on the stock NPU driver (15.00 versus 6.10 tokens/s), and Qwen2.5-1.5B writes about 2.37 times as fast (11.05 versus 4.67 tokens/s). During those tests the NPU reached 1000 MHz at 850 mV. Peak temperature was about 47 C.
 
 #### Method
 
 - llama.cpp v1.3.0, commit `f1abd29`, built natively for this board.
-- RKLLM 1.2.3 for the Qwen2.5-1.5B NPU run, and RKLLM 1.3.0 for the Llama-3.2-1B NPU run. The NPU driver is `rknpu` 0.9.8 in non-IOMMU mode.
+- RKLLM 1.2.3 for the Qwen2.5 NPU runs, and RKLLM 1.3.0 for the Llama-3.2-1B NPU runs. The NPU driver is `rknpu` 0.9.8 in non-IOMMU mode. Stock rows used the installed driver. Patched rows used the experimental patch below, loaded by hand for the test.
 - The board was cooled below 50 C between runs.
 - Model files and Hugging Face sources:
 
@@ -410,11 +414,60 @@ CPU cores 0-3 are Cortex-A55. Cores 4-7 are Cortex-A76. The 4-thread runs used `
 | `qwen2.5-3b-instruct-q4_k_m.gguf` | [Qwen/Qwen2.5-3B-Instruct-GGUF](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF) |
 | `Qwen2.5-1.5B-Instruct-rk3588-v123-w8a8.rkllm` | [GatekeeperZA/Qwen2.5-1.5B-Instruct-RKLLM-v1.2.3](https://huggingface.co/GatekeeperZA/Qwen2.5-1.5B-Instruct-RKLLM-v1.2.3) |
 | `RK3588/Llama-3.2-1B-Instruct_RK3588_w8a8.rkllm` | [HanzoHuang/Llama-3.2-1B-Instruct-RKLLM](https://huggingface.co/HanzoHuang/Llama-3.2-1B-Instruct-RKLLM) |
+| Qwen2.5-3B-Instruct W8A8 RKLLM | [HanzoHuang/Qwen2.5-3B-Instruct-RKLLM](https://huggingface.co/HanzoHuang/Qwen2.5-3B-Instruct-RKLLM) |
+
+#### NPU driver fix
+
+The stock `rknpu` 0.9.8 driver had two problems.
+
+- The `rknpu_ondemand` governor never updated its frequency. It returned the initial 200 MHz and never scaled up when work arrived, even though the NPU lists 300 to 1000 MHz. The stock rows above are those 200 MHz results. Rockchip's own figure for Qwen2.5 1.5B W8A8 is about 16.3 tokens/s. The stock driver gave 4.67.
+- Powering off the NPU power domain while its clock was on the PVTPLL inside that domain wedged the NPU and rebooted the board. At 200 MHz the NPU clock comes from a source outside the NPU. At 300 to 1000 MHz it uses a clock generator inside the NPU power domain. If that domain is turned off before the clock is switched back to 200 MHz, the NPU fails to power on again.
+
+The earlier attempt to force maximum clocks with the stock driver and the userspace governor rebooted the board twice. The patch below is the fix for the clock and power-domain sequence. Voltage at 1 GHz matches the vendor's 850 mV.
+
+The patch is [`patches/rknpu-0.9.8-dvfs-fix.patch`](https://nokaangel.github.io/rk3588-guide/patches/rknpu-0.9.8-dvfs-fix.patch). It is for the w568w/rknpu-module 0.9.8 source. It does:
+
+- Before turning the NPU off, switch the NPU clock back to 200 MHz. After the NPU power domains are on again, restore the higher frequency.
+- If a frequency change is requested while the NPU is off, save the request and apply it when the NPU turns on.
+- When speeding up, raise the voltage before raising the clock. When slowing down, lower the clock before lowering the voltage. The voltages come from the board's device tree: 675 mV at 300 to 600 MHz, 700 mV at 700 MHz, 750 mV at 800 MHz, 800 mV at 900 MHz, and 850 mV at 1000 MHz.
+- Before changing frequency, wait up to 50 ms for a moment when no NPU job is running. If the NPU stays busy, skip that change.
+- Use `simple_ondemand` as the default governor. It checks NPU load every 50 ms and reports that load correctly.
+- Add an `init_freq` module parameter for a fixed frequency during testing.
+- On unload, remove the frequency-scaling device first.
+
+**The patched driver is experimental and has been tested on this BCM AR3588RK board only**, with Ubuntu 26.04.1 and kernel `7.0.0-56-generic`. It is not installed as the default boot driver. It caused one unexplained board restart in one test run out of many, during the automatic-scaling Llama-3.2-1B test, while the NPU was at 1000 MHz and the chip was about 47 C. No crash log was saved. The board returned to the stock driver. After the patched driver was loaded again, the rerun passed. Short tests at 400, 600, 800 and 1000 MHz also passed.
+
+To build and load the patched driver for testing, download the patch and run these commands as root on the board. Close all programs using the NPU before unloading the driver. These commands do not replace the installed driver. Rebooting loads the original driver again.
+
+```bash
+apt install build-essential patch linux-headers-$(uname -r)
+mkdir -p rknpu-fix
+curl -fsSL -o rknpu-fix/rknpu-0.9.8-dvfs-fix.patch \
+  https://nokaangel.github.io/rk3588-guide/patches/rknpu-0.9.8-dvfs-fix.patch
+cp -a /usr/src/rknpu-0.9.8 rknpu-fix/src
+cd rknpu-fix/src
+patch -p1 --dry-run < ../rknpu-0.9.8-dvfs-fix.patch
+patch -p1 < ../rknpu-0.9.8-dvfs-fix.patch
+make -j4
+```
+
+Then, still in `rknpu-fix/src`, unload the current driver and load the test build:
+
+```bash
+# Keep the NPU powered while switching away from the stock governor.
+echo on > /sys/kernel/debug/rknpu/power
+echo powersave > /sys/class/devfreq/fdab0000.npu/governor
+echo off > /sys/kernel/debug/rknpu/power
+rmmod rknpu
+insmod rknpu.ko
+cat /sys/class/devfreq/fdab0000.npu/governor
+cat /sys/class/devfreq/fdab0000.npu/cur_freq
+```
+
+For a fixed frequency, unload the test module and load it with, for example, `insmod rknpu.ko init_freq=1000000000`. A separate fixed 1000 MHz test of the patched driver measured Llama-3.2-1B at 248.02 ± 1.32 pp512 and 15.12 ± 0.02 tg128, and Qwen2.5-1.5B at 176.00 ± 0.50 pp512 and 11.07 ± 0.03 tg128.
 
 #### Notes
 
-- **NPU numbers are at reduced clocks.** The NPU stayed at 200 MHz for the whole run, even though it lists 300 to 1000 MHz. The `rknpu` driver's automatic mode starts at 200 MHz and never scales up under load, so these are not the chip's maximum. Rockchip's own figure for Qwen2.5 1.5B W8A8 is about 16.3 tokens/s. We got 4.67.
-- **Do not force maximum clocks for now.** Forcing maximum clocks manually with the userspace governor made the board reboot twice. The upstream driver port's notes report freezes from the same method. Voltage at 1 GHz matches the vendor's 850 mV, so the driver is the suspected cause. The fix is still under investigation.
 - **The NPU needs a larger CMA reservation for LLMs in non-IOMMU mode.** Add `cma=2048M` as a new `extlinux.conf` entry, and keep the previous entry as a fallback. Without it, model loads fail with `failed to allocate handle ... errno 22`. Example of the new entry, placed above the previous default:
 
 ```text
@@ -428,9 +481,10 @@ label fullv2cma
 
   Leave the previous entry, for example `fullv2` with `cma=512M`, directly below it. This board's U-Boot has no automatic fallback, so keep that older entry available. See [`configs/extlinux-26.04.conf`](configs/extlinux-26.04.conf) for the earlier 512 MiB example.
 
+- **Qwen2.5-3B W8A8 on the NPU needs about 2942 MiB of contiguous memory**, more than `cma=2048M`, so it did not run. The runtime requested a single contiguous 3085697024-byte buffer. The same CMA limit applies to the stock driver. The 3B model still runs on the CPU.
 - **Vulkan (`panvk`) is slower than the CPU and unstable for llama.cpp.** Runs lost the device or ran out of device memory, so Vulkan has no TTFT result. llama.cpp's OpenCL backend rejects Mali. That backend accepts Adreno and Intel GPUs only.
 - **NPU models are W8A8, while llama.cpp models are 4-bit GGUF.** This compares the same base models, not identical quantization.
-- **Takeaway:** for now, the CPU pinned to the 4 A76 cores is the best choice for text generation. The NPU is fastest to first token.
+- **Takeaway:** with the patched driver, the NPU is close to the CPU's best text generation on Llama 1B (15.00 versus 20.00 tokens/s on the 4 A76 cores), and it is much faster at prompt reading and first token, at low temperatures (peak about 47 C). The CPU pinned to the 4 A76 cores stays a solid choice, including for bigger models like Qwen 3B.
 
 ### Reproducing the benchmarks
 
@@ -1261,7 +1315,8 @@ The initramfs must include and load them, or the kernel can't power the storage 
 
 | File | What it is |
 | --- | --- |
-| [`data/llm-benchmarks.csv`](data/llm-benchmarks.csv) | AI / LLM benchmark aggregates from Jan 2, 2027 |
+| [`data/llm-benchmarks.csv`](data/llm-benchmarks.csv) | AI / LLM benchmark aggregates from Jan 2, 2027, including stock and patched NPU rows |
+| [`patches/rknpu-0.9.8-dvfs-fix.patch`](patches/rknpu-0.9.8-dvfs-fix.patch) | Experimental `rknpu` 0.9.8 frequency and power-domain fix |
 | [`configs/rk3588-bcm-ar3588rk-full-v2.dts`](configs/rk3588-bcm-ar3588rk-full-v2.dts) | Final device tree source for Ubuntu 26.04 on kernel 7.0 (`full-v2`) |
 | [`configs/99-usb-hub-power.rules`](configs/99-usb-hub-power.rules) | udev rule keeping the USB 3 hub and the xHCI root hubs out of runtime power saving (26.04) |
 | [`configs/extlinux-26.04.conf`](configs/extlinux-26.04.conf) | Example `extlinux.conf` entry for Ubuntu 26.04 on kernel 7.0 |
